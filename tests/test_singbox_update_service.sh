@@ -40,7 +40,13 @@ setup_service_update_case() {
     ensure_node_dependencies() { return 0; }
     node_core_artifacts_present() { return 0; }
     node_exists() { return 0; }
+    configured_node_protocols() { printf 'vless,ss\n'; }
     require_valid_node_state_if_present() { return 0; }
+    # shellcheck disable=SC2034 # 生产运行验收读取节点信息。
+    load_protocol_state() {
+        if [ "$1" = vless ]; then PORT=20002 DOMAIN=vless.example REALITY_PRIVATE_KEY=fixture
+        else PORT=20001; fi
+    }
     check_node_config_set() { return 0; }
     repair_node_uri_cache_best_effort() { return 0; }
     service_manager_is_active() { [ "$case_active" = 1 ]; }
@@ -125,8 +131,15 @@ test_update_failure_restores_original_service_matrix() {
                                     "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
                                 cp -a "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" "$case_root/original"
                             fi
+                            wait_for_port_listener() { printf 'listener:%s:%s\n' "$1" "$2" >> "$case_root/events"; }
                             if update_singbox > "$case_root/output" 2>&1; then fail '安装失败必须返回失败'; fi
                             assert_service_update_restored "$active" "$enabled" "$managed"
+                            if [ "$managed" = 1 ]; then
+                                assert_file_contains "$case_root/events" '^listener:20002:tcp$'
+                                assert_file_contains "$case_root/events" '^listener:20001:both$'
+                            else
+                                assert_file_not_contains "$case_root/events" '^listener:' '停服或自定义服务回滚不应要求节点监听'
+                            fi
                         )
                     done
                 done
@@ -266,10 +279,11 @@ test_update_service_snapshot_damage_and_legacy_are_rejected() {
                 corrupt) printf 'tamper\n' >> "$backup_dir/service/systemd-local" ;;
                 missing) rm "$backup_dir/service/systemd-local" ;;
                 symlink) mv "$backup_dir/service/systemd-local" "$backup_dir/saved"; ln -s ../saved "$backup_dir/service/systemd-local" ;;
-                legacy) sed -i 's/^version=2$/version=1/' "$backup_dir/state"; rm -rf "$backup_dir/service" ;;
+                legacy) sed -i 's/^version=.*/version=1/; /^node_protocols=/d' "$backup_dir/state"; rm -rf "$backup_dir/service" ;;
                 binary) rm "$backup_dir/old-binary" ;;
             esac
             if recover_pending_singbox_update > "$case_root/output" 2>&1; then fail '不完整事务必须拒绝恢复'; fi
+            if [ "$damage" = legacy ]; then assert_file_contains "$case_root/output" '旧版 sing-box 更新事务没有原服务定义快照'; fi
             assert_eq 1.13.14 "$(singbox_version)" '拒绝恢复时不得改写二进制'
             assert_empty_file "$case_root/events" '拒绝恢复时不得 reload 或启动服务'
             [ -f "$backup_dir/pending" ] || fail '不完整事务必须保留'
@@ -289,6 +303,250 @@ test_update_managed_service_restore_requires_original_process() {
         [ -f "$SINGBOX_UPDATE_TRANSACTION_DIR/pending" ] || fail '服务状态恢复不完整必须保留事务'
         assert_file_contains "$case_root/output" '原服务状态恢复失败'
     )
+}
+
+test_update_checks_running_node_listeners_before_commit() {
+    local scenario
+    require_root_permission_semantics || return "$?"
+    for scenario in missing-vless missing-ss-tcp missing-ss-udp ready stopped; do
+        (
+            setup_service_update_case "listeners-$scenario"
+            [ "$scenario" != stopped ] || case_active=0
+            run_singbox_installer() { write_update_test_binary "$SINGBOX_RELEASE_VERSION"; }
+            setup_service() { printf 'ExecStart=%s run -C /etc/sing-box/vpsbox.d\n' "$case_binary" > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"; }
+            sleep() { :; }
+            ss() {
+                printf 'ss:%s\n' "$*" >> "$case_root/events"
+                case "$*" in
+                    '-H -ltn')
+                        [ "$scenario" = missing-vless ] || printf 'LISTEN 0 128 0.0.0.0:20002 0.0.0.0:*\n'
+                        [ "$scenario" = missing-ss-tcp ] || printf 'LISTEN 0 128 0.0.0.0:20001 0.0.0.0:*\n' ;;
+                    '-H -lun')
+                        [ "$scenario" = missing-ss-udp ] || printf 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:*\n' ;;
+                    *) return 2 ;;
+                esac
+            }
+            case "$scenario" in
+                missing-*)
+                    if update_singbox > "$case_root/output" 2>&1; then fail "监听缺失时不得提交更新：$scenario"; fi
+                    assert_file_contains "$case_root/output" '节点完整性或监听验收失败'
+                    assert_file_not_contains "$case_root/output" '更新完成'
+                    assert_service_update_restored 1 1 0 ;;
+                ready|stopped)
+                    update_singbox > "$case_root/output" 2>&1
+                    assert_eq "$SINGBOX_RELEASE_VERSION" "$(singbox_version)"
+                    [ ! -e "$SINGBOX_UPDATE_TRANSACTION_DIR" ] || fail '成功更新必须清理事务'
+                    if [ "$scenario" = stopped ]; then
+                        assert_eq 0 "$case_active"
+                        assert_file_not_contains "$case_root/events" '^(ss:|start)'
+                    else
+                        assert_eq 1 "$case_active"
+                        assert_file_contains "$case_root/events" '^ss:-H -lun$'
+                    fi ;;
+            esac
+        )
+    done
+}
+
+test_update_rechecks_service_after_listeners() {
+    require_root_permission_semantics || return "$?"
+    (
+        setup_service_update_case listener-exit
+        case_managed=1
+        printf 'ExecStart=%s run -C /etc/sing-box/vpsbox.d\n' "$case_binary" > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+        cp -a "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" "$case_root/original"
+        run_singbox_installer() { write_update_test_binary "$SINGBOX_RELEASE_VERSION"; }
+        setup_service() { :; }
+        # 最后一次监听检查仍成功，但新版服务已经退出，回滚后则只剩服务管理器报告 active。
+        wait_for_port_listener() {
+            [ "$2" = both ] || return 0
+            if [ "$(singbox_version)" = "$SINGBOX_RELEASE_VERSION" ]; then
+                case_active=0
+            else
+                case_managed=0
+            fi
+        }
+        if update_singbox > "$case_root/output" 2>&1; then fail '监听验收期间服务退出不得提交更新'; fi
+        assert_file_not_contains "$case_root/output" '更新完成'
+        assert_file_contains "$case_root/output" '旧 sing-box 已恢复，但受管节点完整性或监听验收失败'
+        assert_eq 1.13.13 "$(singbox_version)"
+        singbox_update_transaction_valid || fail '回滚验收时受管进程消失必须保留事务'
+        wait_for_port_listener() { :; }
+        recover_pending_singbox_update > "$case_root/retry" 2>&1
+        assert_service_update_restored 1 1 1
+    )
+}
+
+test_update_rollback_requires_managed_listeners_on_retry() {
+    require_root_permission_semantics || return "$?"
+    (
+        local udp_ready=0
+        setup_service_update_case rollback-listeners
+        case_managed=1 case_package=available
+        printf 'ExecStart=%s run -C /etc/sing-box/vpsbox.d\n' "$case_binary" > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+        cp -a "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" "$case_root/original"
+        run_singbox_installer() { write_update_test_binary "$SINGBOX_RELEASE_VERSION"; }
+        setup_service() { :; }
+        wait_for_port_listener() {
+            printf '%s:%s:%s\n' "$(singbox_version)" "$1" "$2" >> "$case_root/events"
+            [ "$2" != both ] || [ "$udp_ready" = 1 ]
+        }
+        if update_singbox > "$case_root/output" 2>&1; then fail '新版和旧版均缺监听时不得提交'; fi
+        assert_file_contains "$case_root/events" "^$SINGBOX_RELEASE_VERSION:20001:both$"
+        assert_file_contains "$case_root/events" '^1\.13\.13:20001:both$'
+        assert_file_contains "$case_root/output" '旧 sing-box 已恢复，但受管节点完整性或监听验收失败'
+        assert_file_not_contains "$case_root/output" '更新完成|旧 sing-box 二进制和服务状态已恢复'
+        assert_file_contains "$SINGBOX_UPDATE_TRANSACTION_STATE" '^node_protocols=vless,ss$'
+        singbox_update_transaction_valid || fail '回滚验收失败必须保留可恢复事务'
+
+        if uninstall_all </dev/null > "$case_root/uninstall" 2>&1; then fail '未恢复时不得进入卸载流程'; fi
+        assert_file_contains "$case_root/uninstall" '尚未恢复的 sing-box 更新'
+        if update_singbox > "$case_root/retry" 2>&1; then fail '未恢复时不得再次更新'; fi
+        assert_file_contains "$case_root/retry" '尚未恢复的 sing-box 更新'
+
+        # 启动恢复不能因为某一协议的配置与状态同时消失而缩小验收范围。
+        udp_ready=1
+        configured_node_protocols() { printf 'vless\n'; }
+        if recover_pending_singbox_update > "$case_root/output" 2>&1; then fail '原节点缺失时不得清理恢复材料'; fi
+        assert_file_contains "$case_root/output" '当前节点协议与 sing-box 更新前不一致'
+        configured_node_protocols() { printf 'vless,ss\n'; }
+        recover_pending_singbox_update > "$case_root/output" 2>&1
+        assert_service_update_restored 1 1 1
+    )
+}
+
+test_update_rollback_checks_nodes_without_managed_listeners() {
+    local active
+    require_root_permission_semantics || return "$?"
+    for active in 0 1; do
+        (
+            setup_service_update_case "rollback-static-$active"
+            case_active="$active"
+            # 原服务停止或运行自定义配置，都应保留更新前已有的受管节点。
+            run_singbox_installer() {
+                write_update_test_binary "$SINGBOX_RELEASE_VERSION"
+                configured_node_protocols() { printf 'none\n'; }
+                return 23
+            }
+            wait_for_port_listener() { printf 'listener\n' >> "$case_root/events"; return 1; }
+            if update_singbox > "$case_root/output" 2>&1; then fail '安装失败不应成功'; fi
+            assert_eq 1.13.13 "$(singbox_version)"
+            assert_eq "$active" "$case_active"
+            singbox_update_transaction_valid || fail '节点丢失时不得清理停服或自定义服务的恢复材料'
+            assert_file_contains "$case_root/output" '当前节点协议与 sing-box 更新前不一致'
+
+            configured_node_protocols() { printf 'vless,ss\n'; }
+            require_valid_node_state_if_present() { return 1; }
+            if recover_pending_singbox_update > "$case_root/output" 2>&1; then fail '节点不完整时不得完成恢复'; fi
+            singbox_update_transaction_valid || fail '重试失败必须保留恢复材料'
+            require_valid_node_state_if_present() { return 0; }
+            recover_pending_singbox_update > "$case_root/output" 2>&1
+            assert_service_update_restored "$active" 1 0
+            assert_file_not_contains "$case_root/events" '^listener$'
+        )
+    done
+}
+
+test_update_requires_readable_protocol_record() {
+    local fault
+    require_root_permission_semantics || return "$?"
+    for fault in missing symlink field no-nodes; do
+        (
+            setup_service_update_case "protocol-record-$fault"
+            if [ "$fault" = no-nodes ]; then
+                node_core_artifacts_present() { return 1; }
+                configured_node_protocols() { printf 'none\n'; }
+            fi
+            setup_service() { printf 'ExecStart=%s run -C /etc/sing-box/vpsbox.d\n' "$case_binary" > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"; }
+            wait_for_port_listener() { :; }
+            run_singbox_installer() {
+                write_update_test_binary "$SINGBOX_RELEASE_VERSION"
+                mv "$SINGBOX_UPDATE_TRANSACTION_STATE" "$case_root/original-state" || return 1
+                case "$fault" in
+                    missing) configured_node_protocols() { printf 'vless\n'; } ;;
+                    symlink) ln -s "$case_root/original-state" "$SINGBOX_UPDATE_TRANSACTION_STATE" ;;
+                    field) sed '/^node_protocols=/d' "$case_root/original-state" > "$SINGBOX_UPDATE_TRANSACTION_STATE" &&
+                        chmod 600 "$SINGBOX_UPDATE_TRANSACTION_STATE" ;;
+                    no-nodes) : ;;
+                esac
+            }
+            if update_singbox > "$case_root/output" 2>&1; then fail "记录损坏时不得完成更新：$fault"; fi
+            assert_file_contains "$case_root/output" '无法读取 sing-box 更新前的节点协议清单'
+            assert_file_not_contains "$case_root/output" '更新完成'
+            assert_eq 1.13.13 "$(singbox_version)"
+            [ -f "$SINGBOX_UPDATE_TRANSACTION_DIR/pending" ] && [ -f "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" ] ||
+                fail '回滚无法验收时必须保留事务和旧二进制'
+            mv -f "$case_root/original-state" "$SINGBOX_UPDATE_TRANSACTION_STATE"
+            if [ "$fault" = missing ]; then configured_node_protocols() { printf 'vless,ss\n'; }; fi
+            recover_pending_singbox_update > "$case_root/retry" 2>&1
+            assert_service_update_restored 1 1 0
+        )
+    done
+}
+
+test_pending_update_blocks_start_but_allows_emergency_stop() {
+    require_root_permission_semantics || return "$?"
+    (
+        local backup_dir='' enabled='' active='' action
+        setup_service_update_case pending-actions
+        prepare_singbox_update_transaction "$case_binary" 1.13.13 backup_dir enabled active
+        forbid_init
+        ensure_node_runtime_commands() { forbid '未恢复时不得准备启动依赖'; }
+        for action in start_service_action restart_service_action; do
+            if "$action" > "$case_root/output" 2>&1; then fail "更新未恢复时不得执行 $action"; fi
+            assert_file_contains "$case_root/output" '尚未恢复的 sing-box 更新'
+        done
+        assert_no_forbidden
+        assert_empty_file "$case_root/events"
+        stop_service_action > "$case_root/output" 2>&1
+        assert_eq 0 "$case_active"
+        assert_file_contains "$case_root/output" '恢复.*可能重新启动'
+        assert_file_contains "$case_root/output" '服务已停止'
+        singbox_update_transaction_valid || fail '紧急停止不得破坏恢复依据'
+        recover_pending_singbox_update > "$case_root/retry" 2>&1
+        assert_service_update_restored 1 1 0
+        stop_service_action > "$case_root/output" 2>&1
+        assert_file_not_contains "$case_root/output" '可能重新启动'
+    )
+}
+
+test_update_protocol_record_versions() {
+    local scenario
+    require_root_permission_semantics || return "$?"
+    for scenario in missing invalid duplicate v2-with-list v2-without-list; do
+        (
+            local backup_dir='' enabled='' active=''
+            setup_service_update_case "version-$scenario"
+            prepare_singbox_update_transaction "$case_binary" 1.13.13 backup_dir enabled active
+            cp -a "$backup_dir/state" "$case_root/saved-state"
+            case "$scenario" in
+                missing) sed -i '/^node_protocols=/d' "$backup_dir/state" ;;
+                invalid) sed -i 's/^node_protocols=.*/node_protocols=other/' "$backup_dir/state" ;;
+                duplicate) printf 'node_protocols=vless\n' >> "$backup_dir/state" ;;
+                v2-with-list) sed -i 's/^version=.*/version=2/' "$backup_dir/state" ;;
+                v2-without-list) sed -i 's/^version=.*/version=2/; /^node_protocols=/d' "$backup_dir/state" ;;
+            esac
+            write_update_test_binary "$SINGBOX_RELEASE_VERSION"
+            if [ "$scenario" != v2-without-list ]; then
+                configured_node_protocols() { printf 'vless\n'; }
+                if recover_pending_singbox_update > "$case_root/output" 2>&1; then
+                    fail "协议清单损坏或节点缺失时不得报告恢复成功：$scenario"
+                fi
+                [ -f "$backup_dir/pending" ] && [ -f "$backup_dir/old-binary" ] || fail '必须保留更新事务'
+                if [ "$scenario" = v2-with-list ]; then
+                    assert_file_contains "$case_root/output" '当前节点协议与 sing-box 更新前不一致'
+                else
+                    assert_eq "$SINGBOX_RELEASE_VERSION" "$(singbox_version)"
+                    assert_empty_file "$case_root/events" '清单无效必须在操作服务前拒绝恢复'
+                    cp -a "$case_root/saved-state" "$backup_dir/state"
+                fi
+                configured_node_protocols() { printf 'vless,ss\n'; }
+            fi
+            assert_file_contains "$case_root/saved-state" '^version=3$'
+            recover_pending_singbox_update > "$case_root/retry" 2>&1
+            assert_service_update_restored 1 1 0
+        )
+    done
 }
 
 test_update_snapshot_failure_prevents_installer() {
@@ -313,6 +571,13 @@ tests=(
     test_update_restores_absent_service_and_vendor_definition
     test_update_service_snapshot_damage_and_legacy_are_rejected
     test_update_managed_service_restore_requires_original_process
+    test_update_checks_running_node_listeners_before_commit
+    test_update_rechecks_service_after_listeners
+    test_update_rollback_requires_managed_listeners_on_retry
+    test_update_rollback_checks_nodes_without_managed_listeners
+    test_update_requires_readable_protocol_record
+    test_pending_update_blocks_start_but_allows_emergency_stop
+    test_update_protocol_record_versions
     test_update_snapshot_failure_prevents_installer
 )
 run_registered_test_suite "${BASH_SOURCE[0]}" "sing-box service update tests" "${tests[@]}"

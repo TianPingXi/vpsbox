@@ -979,6 +979,38 @@ test_stopped_sibling_port_is_rejected() {
     assert_file_contains "$TEST_TMP/sibling-port.err" '端口 20001 已被另一个节点使用'
 }
 
+test_ssh_port_changes_respect_stopped_node_ports() {
+    (
+        local output="$TEST_TMP/ssh-node-port.out"
+        set_node_paths "$TEST_TMP/ssh-node-port"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_config_fixture "$SS_CONFIG_PATH" 23333
+        write_ss_state_fixture "$SS_STATE_FILE" 23333
+        write_vless_config_fixture "$VLESS_CONFIG_PATH" 22
+        write_vless_state_fixture "$VLESS_STATE_FILE" 22
+        SSHD_MAIN_CONF="$CONFIG_DIR/sshd_config"
+        printf 'Port 2201\n' > "$SSHD_MAIN_CONF"
+        ss() { :; }
+        sshd_binary() { printf '/bin/true\n'; }
+        ssh_socket_activation_enabled_or_active() { return 1; }
+        ssh_effective_ports_csv() { printf '2201\n'; }
+        docker_reserved_ports_for_port_choice() { printf '\n'; }
+        validate_ssh_access_controls() { :; }
+        firewall_runtime_enabled() { return 1; }
+        forbid_init
+        apply_ssh_port_target_transaction() { forbid '节点占用的端口不得进入 SSH 事务'; }
+        assert_eq 2202 "$(choose_ssh_target_port <<< $'\n22\n2202' 2> "$output")"
+        assert_file_contains "$output" '23333 已被受管节点使用'
+        assert_file_contains "$output" '22 已被受管节点使用'
+        if restore_ssh_port_to_22 <<< YES > "$output" 2>&1; then fail '恢复到 22 不得占用停服节点端口'; fi
+        assert_file_contains "$output" 'TCP 22 已被受管节点使用'
+        rm -- "$SS_STATE_FILE"
+        if apply_ssh_port_change <<< $'2202\nYES' > "$output" 2>&1; then fail '节点残缺时不得猜测可用端口'; fi
+        assert_file_contains "$output" '无法可靠读取受管节点端口'
+        assert_no_forbidden
+    )
+}
+
 test_stopped_target_port_is_rechecked_against_system_listeners() {
     (
         local output="$TEST_TMP/stopped-target-port.out"
@@ -1808,7 +1840,7 @@ test_verify_runtime_checks_both_protocols() {
     (
         local checked=""
         service_is_running() { return 0; }
-        protocol_visible_exists() { return 0; }
+        configured_node_protocols() { printf 'vless,ss\n'; }
         load_protocol_state() {
             if [ "$1" = vless ]; then
                 PORT=20002
@@ -2198,6 +2230,45 @@ test_unrecovered_pending_transaction_blocks_new_operation() {
     )
 }
 
+test_pending_node_rollback_blocks_service_changes() {
+    (
+        local output="$TEST_TMP/pending-actions.out" action running=1
+        local SINGBOX_UPDATE_TRANSACTION_DIR="$TEST_TMP/pending-actions/vpsbox-state/singbox-update"
+        OS=unknown
+        is_systemd() { return 1; }
+        setup_node_commit_case pending-actions
+        service_manager_is_active() { [ "$running" = 1 ]; }
+        service_stop() { return 1; }
+        stop_singbox_config_processes() { :; }
+        singbox_config_pids() { :; }
+        run_menu_action fail_after_node_rollback '测试失败' '操作前' > "$output" 2>&1
+        assert_file_contains "$output" '未能确认完整恢复'
+        assert_eq '' "$ACTIVE_NODE_BACKUP"
+
+        forbid_init
+        ensure_node_runtime_commands() { forbid '节点未恢复时不得准备启动依赖'; }
+        prepare_singbox_update_inputs() { forbid '节点未恢复时不得准备更新'; }
+        for action in start_service_action restart_service_action update_singbox uninstall_all; do
+            if "$action" </dev/null > "$output" 2>&1; then fail "节点未恢复时不得执行 $action"; fi
+            assert_file_contains "$output" '尚未恢复的节点事务'
+        done
+        assert_no_forbidden
+        service_stop() { running=0; }
+        stop_service_action > "$output" 2>&1
+        assert_eq 0 "$running"
+        assert_file_contains "$output" '节点事务.*可能重新启动'
+        assert_eq 20099 "$(configured_node_ports_csv)"
+        [ -f "$NODE_TRANSACTION_DIR/pending" ] || fail '紧急停服不得清理节点事务'
+
+        service_disable() { :; }
+        firewall_refresh_if_enabled() { :; }
+        recover_pending_node_transaction > "$output" 2>&1
+        assert_eq 20001 "$(configured_node_ports_csv)"
+        uninstall_all </dev/null > "$output" 2>&1
+        assert_file_contains "$output" '已取消卸载'
+    )
+}
+
 test_pending_transaction_recovers_after_hard_interruption() {
     (
         set_node_paths "$TEST_TMP/pending-recovery"
@@ -2448,6 +2519,8 @@ test_node_commit_pending_cleanup_failure_keeps_committed_state() {
         assert_eq "" "$ACTIVE_NODE_BACKUP" "提交点后必须立即清除活动事务句柄"
         [ -f "$NODE_TRANSACTION_DIR/committed" ] || fail "必须保留 committed 标记"
         [ -f "$NODE_TRANSACTION_DIR/pending" ] || fail "失败的 pending 清理应保留原标记"
+        uninstall_all </dev/null > "$TEST_TMP/committed-cancel.out" 2>&1
+        assert_file_contains "$TEST_TMP/committed-cancel.out" '已取消卸载' '已提交的清理残留不得阻止进入卸载确认'
 
         recover_pending_node_transaction >/dev/null
 
@@ -2980,6 +3053,84 @@ test_aggregate_uri_drift_does_not_invalidate_core_node() {
     )
 }
 
+test_singbox_update_does_not_skip_damaged_or_removed_nodes() {
+    local damage
+    require_root_permission_semantics || return "$?"
+    for damage in state permissions pair; do
+        (
+            local active=1 dir="$TEST_TMP/update-$damage"
+            set_node_paths "$dir/config"
+            mkdir -p "$NODE_CONFIG_DIR" "$dir/bin"
+            write_ss_config_fixture "$SS_CONFIG_PATH"
+            write_ss_state_fixture "$SS_STATE_FILE"
+            write_vless_config_fixture "$VLESS_CONFIG_PATH"
+            write_vless_state_fixture "$VLESS_STATE_FILE"
+            cp "$TEST_TMP/bin/sing-box" "$dir/bin/"
+            PATH="$dir/bin:$PATH"
+            SINGBOX_UPDATE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/singbox-update"
+            # shellcheck disable=SC2034 # 生产事务读取此路径。
+            SINGBOX_UPDATE_TRANSACTION_STATE="$SINGBOX_UPDATE_TRANSACTION_DIR/state"
+            mock_singbox_update_service_files "$dir/units"
+            is_systemd() { return 0; }
+            singbox_binary_is_package_managed() { return 0; }
+            prepare_singbox_rollback_package() { return 1; }
+            service_is_enabled() { return 1; }
+            service_disable() { :; }
+            service_manager_is_active() { [ "$active" = 1 ]; }
+            service_stop() { active=0; }
+            service_start() { active=1; }
+            singbox_config_pids() { [ "$active" = 0 ] || printf '424242\n'; }
+            stop_singbox_config_processes() { :; }
+            setup_service() { :; }
+            wait_for_port_listener() { printf '%s:%s\n' "$1" "$2" >> "$dir/ports"; }
+            run_singbox_installer() {
+                sed -i "s/1\.13\.14/$SINGBOX_RELEASE_VERSION/g" "$dir/bin/sing-box" || return 1
+                case "$damage" in
+                    state) mv "$SS_STATE_FILE" "$dir/state-away" ;;
+                    permissions) chmod 640 "$SS_STATE_FILE" ;;
+                    pair) mv "$SS_STATE_FILE" "$dir/state-away" && mv "$SS_CONFIG_PATH" "$dir/config-away" ;;
+                esac
+            }
+            if update_singbox > "$dir/output" 2>&1; then fail "节点损坏时不得提交更新：$damage"; fi
+            assert_eq 1.13.14 "$(singbox_version)"
+            assert_file_not_contains "$dir/output" '更新完成'
+            assert_file_contains "$dir/output" '受管节点完整性或监听验收失败'
+            singbox_update_transaction_valid || fail '节点尚未恢复时必须保留可用备份'
+            if [ "$damage" = permissions ]; then
+                # 旧 v2 记录没有协议清单，也不得跳过状态异常的现存节点。
+                sed -i 's/^version=.*/version=2/; /^node_protocols=/d' "$SINGBOX_UPDATE_TRANSACTION_STATE"
+                if recover_pending_singbox_update > "$dir/output" 2>&1; then fail '旧记录恢复不得忽略损坏状态'; fi
+                chmod 600 "$SS_STATE_FILE"
+            else
+                mv "$dir/state-away" "$SS_STATE_FILE"
+                if [ "$damage" = pair ]; then mv "$dir/config-away" "$SS_CONFIG_PATH"; fi
+            fi
+            if [ "$damage" = pair ]; then
+                # 即使节点已补回，同一次菜单会话仍须先完成旧版本的恢复验收。
+                firewall_prepare_port_transition() { touch "$dir/firewall-started"; }
+                firewall_complete_port_transition() { :; }
+                port_in_use_for_protocols() { return 1; }
+                run_menu_action delete_node <<< y > "$dir/delete" 2>&1
+                assert_file_contains "$dir/delete" '尚未恢复的 sing-box 更新'
+                assert_file_not_contains "$dir/delete" '节点已删除'
+                assert_eq '20001,20002' "$(configured_node_ports_csv)"
+                [ ! -e "$dir/firewall-started" ] && [ ! -e "$NODE_TRANSACTION_DIR" ] ||
+                    fail '更新未恢复时不得启动节点事务或联动防火墙'
+                singbox_update_transaction_valid || fail '拒绝删除后应仍可恢复更新'
+            fi
+            : > "$dir/ports"
+            recover_pending_singbox_update > "$dir/output" 2>&1
+            assert_file_contains "$dir/ports" '^20001:both$'
+            assert_file_contains "$dir/ports" '^20002:tcp$'
+            [ ! -e "$SINGBOX_UPDATE_TRANSACTION_DIR" ] || fail '完整恢复后应清理记录'
+            if [ "$damage" = pair ]; then
+                delete_node <<< y > "$dir/delete" 2>&1
+                assert_eq vless "$(configured_node_protocols)"
+            fi
+        )
+    done
+}
+
 test_singbox_update_rejects_mismatched_layout_before_download() {
     (
         local event_log="$TEST_TMP/update-mismatch.events"
@@ -3258,6 +3409,7 @@ main() {
         test_uri_cache_repair_refuses_unsafe_paths
         test_unsafe_uri_cache_does_not_block_node_transaction
         test_stopped_sibling_port_is_rejected
+        test_ssh_port_changes_respect_stopped_node_ports
         test_stopped_target_port_is_rechecked_against_system_listeners
         test_delete_one_protocol_keeps_sibling_running
         test_delete_last_protocol_disables_service
@@ -3288,6 +3440,7 @@ main() {
         test_state_file_field_validation_rejects_malformed_values
         test_firewall_sync_failure_does_not_block_node_transaction_completion
         test_unrecovered_pending_transaction_blocks_new_operation
+        test_pending_node_rollback_blocks_service_changes
         test_absent_backup_entry_removes_target_and_invalid_entry_is_rejected
         test_absent_node_directory_backup_removes_dangling_link
         test_pending_transaction_recovers_after_hard_interruption
@@ -3311,6 +3464,7 @@ main() {
         test_staged_core_validation_does_not_require_uri_files
         test_aggregate_uri_drift_does_not_invalidate_core_node
         test_singbox_update_rejects_mismatched_layout_before_download
+        test_singbox_update_does_not_skip_damaged_or_removed_nodes
         test_uri_group_failure_restores_old_files
         test_last_uri_delete_failure_is_not_masked
         test_insecure_node_permissions_are_rejected

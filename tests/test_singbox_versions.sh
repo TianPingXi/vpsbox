@@ -10,7 +10,7 @@ version_case() {
     require_root_permission_semantics || return "$?"
     VPSBOX_STATE_DIR="$TEST_TMP/$1"
     mkdir -m 700 "$VPSBOX_STATE_DIR"
-    version_result=1.14.4 version_failure=0
+    version_result=1.14.9 version_failure=0
     : > "$VPSBOX_STATE_DIR/calls"
     fetch_singbox_latest_version() {
         printf 'fetch\n' >> "$VPSBOX_STATE_DIR/calls"
@@ -24,15 +24,15 @@ test_versions_cache_and_manual_refresh() {
     (
         version_case cache
         check_singbox_latest_version
-        assert_eq 1.14.4 "$SINGBOX_LATEST_VERSION"
+        assert_eq 1.14.9 "$SINGBOX_LATEST_VERSION"
         check_singbox_latest_version
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")"
-        version_result=1.14.5
+        version_result=1.14.10
         singbox_version_advice 1
         assert_eq WARN "$SINGBOX_NOTICE_LEVEL"
         [[ "$SINGBOX_NOTICE" == *尚未纳入* && "$SINGBOX_NOTICE" == *可通过菜单更新* ]] || fail '提示必须区分受管目标与上游版本'
         assert_eq 2 "$(wc -l < "$VPSBOX_STATE_DIR/calls")"
-        assert_eq 1.14.4 "$SINGBOX_RELEASE_VERSION" '查询不得修改安装目标'
+        assert_eq 1.14.9 "$SINGBOX_RELEASE_VERSION" '查询不得修改安装目标'
     )
 }
 
@@ -105,7 +105,7 @@ test_versions_self_check_uses_shared_notice() {
         protocol_node_status() { printf 'absent\n'; }
         node_uri_artifacts_present() { return 1; }
         self_check_node_stack > "$VPSBOX_STATE_DIR/output"
-        assert_file_contains "$VPSBOX_STATE_DIR/output" 'sing-box 版本.*受管：v1.14.4.*上游稳定版：v1.14.4'
+        assert_file_contains "$VPSBOX_STATE_DIR/output" 'sing-box 版本.*受管：v1\.14\.9.*上游稳定版：v1\.14\.9'
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")"
     )
 }

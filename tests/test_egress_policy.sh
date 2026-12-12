@@ -226,6 +226,52 @@ test_egress_deleting_nodes_refreshes_tags_and_retains_preference() {
     )
 }
 
+test_offline_deletion_reuses_valid_egress_policy() {
+    local scenario
+    for scenario in prefer_ipv4 prefer_ipv6 ipv4_only cn combined corrupt; do
+        (
+            local before sibling rule fragment
+            egress_case "offline-$scenario"
+            egress_add_ss; egress_add_vless
+            case "$scenario" in
+                combined) apply_egress_policy ip:prefer_ipv6; apply_egress_policy on ;;
+                cn|corrupt) apply_egress_policy on ;;
+                *) apply_egress_policy "ip:$scenario" ;;
+            esac
+            fragment="$NODE_CONFIG_DIR/30-egress-policy.json"
+            before="$(read_egress_policy_state)"
+            sibling="$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+            forbid_init
+            command() {
+                if [ "${1:-}" = -v ] && [ "${2:-}" = sing-box ]; then return 1; fi
+                builtin command "$@"
+            }
+            sing-box() { forbid '离线删除不得调用内核'; }
+            download_egress_rules() { forbid '离线删除不得重新下载规则'; }
+            firewall_prepare_port_transition() { :; }
+            firewall_complete_port_transition() { :; }
+            if [ "$scenario" = corrupt ]; then
+                rule="$(jq -r '.route.rule_set[0].path' "$fragment")"
+                printf 'bad\n' >> "$rule"
+                if delete_vless_reality_node <<< y >/dev/null 2>&1; then fail '规则损坏时不得离线删除'; fi
+                [ -f "$VLESS_CONFIG_PATH" ] && [ -f "$VLESS_STATE_FILE" ] || fail '规则损坏时应保留目标节点'
+            else
+                delete_vless_reality_node <<< y >/dev/null
+                validate_egress_policy
+                assert_eq "$before" "$(read_egress_policy_state)"
+                assert_eq "$sibling" "$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+                assert_eq 20101 "$(configured_node_ports_csv)"
+                jq -e '(.route.rules[0].inbound | length) == 1' "$fragment" >/dev/null
+                delete_node_protocol ss <<< y >/dev/null
+                [ ! -e "$fragment" ] || fail '删除最后节点应移除共享配置'
+            fi
+            assert_eq "$before" "$(read_egress_policy_state)"
+            assert_eq 0 "$policy_restarts"
+            assert_no_forbidden
+        )
+    done
+}
+
 test_egress_noop_and_failed_download_preserve_active_policy() {
     (
         egress_case noop
@@ -297,6 +343,43 @@ test_egress_damaged_node_cleanup_keeps_healthy_policy() {
         require_valid_node_state_if_present
         commit_node_transaction
         jq -e '(.route.rules[0].inbound | length) == 1' "$NODE_CONFIG_DIR/30-egress-policy.json" >/dev/null
+    )
+}
+
+test_egress_menus_preserve_emergency_stop_until_recovery() {
+    (
+        egress_case pending-stop
+        egress_add_ss
+        local output="$CONFIG_DIR/output"
+        policy_active=1
+        begin_node_transaction
+        mark_node_transaction_mutated
+        service_stop() { return 1; }
+        run_menu_action fail_after_node_rollback '测试回滚' '操作前' > "$output" 2>&1
+        assert_file_contains "$output" '未能确认完整恢复'
+        service_stop() { policy_active=0; }
+        stop_service_action > "$output" 2>&1
+        assert_eq 0 "$policy_active"
+
+        # 重选当前策略也要先检查事务，不能在判断“无需更改”时恢复原服务。
+        pause() { :; }
+        clear() { :; }
+        ip_outbound_policy_menu <<< $'1\ny\n0' > "$output" 2>&1
+        assert_file_contains "$output" '尚未恢复的节点事务'
+        egress_policy_menu <<< $'2\ny\n0' > "$output" 2>&1
+        assert_file_contains "$output" '尚未恢复的节点事务'
+        if apply_egress_policy update > "$output" 2>&1; then fail '未恢复时不得更新 CN 规则'; fi
+        assert_file_contains "$output" '尚未恢复的节点事务'
+        assert_eq 0 "$policy_active"
+        assert_eq 0 "$policy_restarts"
+        [ -f "$NODE_TRANSACTION_DIR/pending" ] && [ -d "$NODE_TRANSACTION_BACKUP" ] || fail '菜单必须保留恢复材料'
+
+        recover_pending_node_transaction > "$output" 2>&1
+        assert_eq 1 "$policy_active"
+        assert_eq 1 "$policy_restarts"
+        [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '恢复成功后应清理事务'
+        apply_egress_policy ip:default > "$output" 2>&1
+        assert_file_contains "$output" '无需更改'
     )
 }
 
@@ -687,6 +770,7 @@ main() {
         test_egress_missing_rules_can_be_disabled_offline \
         test_egress_backup_uses_snapshot_rules_and_recovers_after_interruption \
         test_egress_deleting_nodes_refreshes_tags_and_retains_preference \
+        test_offline_deletion_reuses_valid_egress_policy \
         test_egress_noop_and_failed_download_preserve_active_policy \
         test_egress_first_enable_failure_restores_v1_snapshot \
         test_egress_unsafe_paths_and_corrupt_rules_are_rejected \
@@ -694,6 +778,7 @@ main() {
         test_egress_legacy_migration_is_explicit_and_recoverable \
         test_egress_domain_update_validation_and_compile_failures_are_atomic \
         test_egress_legacy_disable_and_reenable_upgrades_cached_rules \
+        test_egress_menus_preserve_emergency_stop_until_recovery \
         test_egress_menu_dispatches_only_confirmed_choices \
         test_ip_policy_modes_preserve_nodes_and_cn_state \
         test_ip_policy_only_v4_keeps_full_cn_check_before_filtering \

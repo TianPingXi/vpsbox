@@ -1140,6 +1140,48 @@ test_bbr_fq_runtime_drift_uses_light_repair() {
     )
 }
 
+test_bbr_light_repair_reports_verified_rollback_only() {
+    local scenario
+    for scenario in unreadable restored write-failed mismatch; do
+        (
+            local output="$TEST_TMP/bbr-light-$scenario.out" cc=cubic fq=pfifo_fast
+            forbid_init
+            change_restore_state_readonly() { printf 'none\n'; }
+            bbr_fq_persistent_config_is_current() { return 0; }
+            modprobe() { :; }
+            sysctl() {
+                case "$1 $2" in
+                    '-n net.ipv4.tcp_congestion_control') printf '%s\n' "$cc" ;;
+                    '-n net.core.default_qdisc') [ "$scenario" != unreadable ] && printf '%s\n' "$fq" ;;
+                    '-p '*)
+                        [ "$scenario" != unreadable ] || forbid '未读到旧值时不得修改运行参数'
+                        cc=bbr fq=fq
+                        return 1 ;;
+                    '-w net.ipv4.tcp_congestion_control=cubic')
+                        [ "$scenario" != write-failed ] || return 1
+                        [ "$scenario" = mismatch ] || cc=cubic ;;
+                    '-w net.core.default_qdisc=pfifo_fast') fq=pfifo_fast ;;
+                    *) return 2 ;;
+                esac
+            }
+            if enable_bbr_fq > "$output" 2>&1; then fail '轻量修复失败应返回失败'; fi
+            assert_no_forbidden
+            if [ "$scenario" = restored ]; then
+                assert_eq cubic:pfifo_fast "$cc:$fq"
+                assert_file_contains "$output" '已恢复修改前的运行参数'
+            else
+                assert_file_not_contains "$output" '已恢复修改前的运行参数'
+                if [ "$scenario" = unreadable ]; then
+                    assert_file_contains "$output" '已取消修复'
+                else
+                    assert_eq pfifo_fast "$fq"
+                    assert_file_contains "$output" '无法确认已完整恢复'
+                fi
+            fi
+        )
+    done
+}
+
 test_unsupported_kernel_leaves_no_phantom_pending_change() {
     (
         local changes="$TEST_TMP/bbr-phantom.out"
@@ -3819,6 +3861,7 @@ main() {
         test_cancel_unmodified_ntp_tracking_preserves_existing_baseline
         test_bbr_fq_healthy_is_noop
         test_bbr_fq_runtime_drift_uses_light_repair
+        test_bbr_light_repair_reports_verified_rollback_only
         test_unsupported_kernel_leaves_no_phantom_pending_change
         test_failed_bbr_runtime_restore_keeps_recovery_transaction
         test_tcp_buffer_tiers_preserve_defaults_and_restore_first_baseline

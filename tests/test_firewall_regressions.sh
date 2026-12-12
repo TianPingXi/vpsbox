@@ -1395,21 +1395,23 @@ test_firewall_disable_internal_verifies_service_and_live_table() {
         systemctl() {
             printf 'systemctl:%s\n' "$*" >> "$log"
             case "$1" in
-                is-active|is-enabled) return 1 ;;
+                is-active) printf 'inactive\n'; return 3 ;;
+                is-enabled) printf 'disabled\n'; return 1 ;;
                 *) return 0 ;;
             esac
         }
         nft() {
             printf 'nft:%s\n' "$*" >> "$log"
-            [ "$1" != "list" ]
+            [ "$*" != "list table inet vpsbox" ]
         }
 
         firewall_disable_internal
         assert_file_contains "$log" '^systemctl:disable --now '
-        assert_file_contains "$log" '^systemctl:is-active --quiet '
-        assert_file_contains "$log" '^systemctl:is-enabled --quiet '
+        assert_file_contains "$log" "^systemctl:is-active $FIREWALL_SERVICE_NAME$"
+        assert_file_contains "$log" "^systemctl:is-enabled $FIREWALL_SERVICE_NAME$"
         assert_file_contains "$log" '^nft:delete table inet vpsbox$'
         assert_file_contains "$log" '^nft:list table inet vpsbox$'
+        assert_file_contains "$log" '^nft:list tables$'
         [ ! -e "$FIREWALL_CONFIG" ] && [ ! -e "$FIREWALL_STATE_FILE" ] &&
             [ ! -e "$FIREWALL_SYSTEMD_UNIT" ] ||
             fail "systemd 防火墙确认停用后应删除受管文件"
@@ -1430,9 +1432,13 @@ test_firewall_disable_internal_verifies_service_and_live_table() {
         firewall_control_plane_present() { return 0; }
         is_systemd() { return 0; }
         systemctl() {
-            [ "$1" != "is-active" ]
+            case "$1" in
+                is-active) printf 'active\n' ;;
+                is-enabled) printf 'disabled\n'; return 1 ;;
+                *) return 0 ;;
+            esac
         }
-        nft() { [ "$1" != "list" ]; }
+        nft() { [ "$*" != "list table inet vpsbox" ]; }
 
         if firewall_disable_internal >/dev/null 2>&1; then
             fail "服务仍 active 时防火墙关闭不得报告成功"
@@ -1470,7 +1476,7 @@ test_firewall_disable_internal_verifies_service_and_live_table() {
                     service_active=0
                     ;;
                 "$FIREWALL_SERVICE_NAME status")
-                    [ "$service_active" -eq 1 ]
+                    [ "$service_active" -eq 1 ] || return 3
                     ;;
                 *) return 2 ;;
             esac
@@ -1481,7 +1487,7 @@ test_firewall_disable_internal_verifies_service_and_live_table() {
             service_enabled=0
             rm -f -- "$link"
         }
-        nft() { [ "$1" != "list" ]; }
+        nft() { [ "$*" = "list tables" ]; }
 
         firewall_disable_internal
         assert_file_contains "$log" \
@@ -1496,6 +1502,130 @@ test_firewall_disable_internal_verifies_service_and_live_table() {
             fail "OpenRC 防火墙关闭后不得残留 default 自启链接"
         [ ! -e "$FIREWALL_OPENRC_SERVICE" ] ||
             fail "OpenRC 防火墙确认停用后应删除受管服务脚本"
+    )
+}
+
+test_firewall_disable_requires_confirmed_service_state() {
+    local scenario
+    for scenario in systemd-query systemd-unknown systemd-persistence systemd-enabled openrc-query openrc-runlevel; do
+        (
+            local dir="$TEST_TMP/disable-$scenario" unit retry=0
+            mkdir -p "$dir/runlevels/default"
+            FIREWALL_CONFIG="$dir/config"
+            FIREWALL_STATE_FILE="$dir/state"
+            FIREWALL_SYSTEMD_UNIT="$dir/unit"
+            FIREWALL_OPENRC_SERVICE="$dir/init"
+            FIREWALL_OPENRC_RUNLEVELS_DIR="$dir/runlevels"
+            OS=alpine
+            is_systemd() { [[ "$scenario" == systemd-* ]]; }
+            if is_systemd; then unit="$FIREWALL_SYSTEMD_UNIT"; else unit="$FIREWALL_OPENRC_SERVICE"; fi
+            touch "$FIREWALL_CONFIG" "$FIREWALL_STATE_FILE" "$unit"
+            if [ "$scenario" = openrc-runlevel ]; then rmdir "$dir/runlevels/default"; fi
+            firewall_settle_pending_port_transition() { :; }
+            firewall_recover_pending_rollbacks() { :; }
+            systemctl() {
+                case "$1" in
+                    is-active)
+                        if [ "$retry" = 0 ]; then
+                            case "$scenario" in
+                                systemd-query) return 1 ;;
+                                systemd-unknown) printf 'unknown\n'; return 4 ;;
+                            esac
+                        fi
+                        printf 'inactive\n'; return 3 ;;
+                    is-enabled)
+                        if [ "$retry" = 0 ]; then
+                            case "$scenario" in
+                                systemd-persistence) return 1 ;;
+                                systemd-enabled) printf 'enabled\n'; return 0 ;;
+                            esac
+                        fi
+                        printf 'disabled\n'; return 1 ;;
+                    *) return 0 ;;
+                esac
+            }
+            rc-service() {
+                [ "$2" = status ] || return 0
+                if [ "$retry" = 0 ] && [ "$scenario" = openrc-query ]; then return 1; fi
+                return 3
+            }
+            rc-update() { :; }
+            nft() {
+                case "$*" in
+                    'delete table inet vpsbox') touch "$dir/deleted" ;;
+                    'list tables') return 0 ;;
+                    *) return 1 ;;
+                esac
+            }
+            if firewall_disable_internal > "$dir/output" 2>&1; then fail "未确认服务状态时不得关闭成功：$scenario"; fi
+            assert_file_contains "$dir/output" '无法确认防火墙服务'
+            [ -f "$FIREWALL_CONFIG" ] && [ -f "$FIREWALL_STATE_FILE" ] && [ -f "$unit" ] &&
+                [ ! -e "$dir/deleted" ] || fail '服务状态未确认时必须保留管理文件且不主动删表'
+            retry=1
+            mkdir -p "$dir/runlevels/default"
+            firewall_disable_internal > "$dir/output" 2>&1
+            [ ! -e "$FIREWALL_CONFIG" ] && [ ! -e "$FIREWALL_STATE_FILE" ] && [ ! -e "$unit" ] &&
+                [ -e "$dir/deleted" ] || fail '确认停用后应可正常重试'
+        )
+    done
+}
+
+test_firewall_disable_preserves_files_until_absence_confirmed() {
+    (
+        local dir="$TEST_TMP/firewall-unknown" result
+        mkdir "$dir"
+        FIREWALL_CONFIG="$dir/firewall.nft"
+        FIREWALL_STATE_FILE="$dir/firewall.env"
+        FIREWALL_SYSTEMD_UNIT="$dir/unit"
+        FIREWALL_OPENRC_SERVICE="$dir/openrc"
+        touch "$FIREWALL_CONFIG" "$FIREWALL_STATE_FILE" "$FIREWALL_SYSTEMD_UNIT"
+        firewall_settle_pending_port_transition() { :; }
+        firewall_recover_pending_rollbacks() { :; }
+        firewall_control_plane_present() { return 0; }
+        is_systemd() { return 0; }
+        systemctl() {
+            case "$1" in
+                is-active) printf 'inactive\n'; return 3 ;;
+                is-enabled) printf 'not-found\n'; return 4 ;;
+                *) return 0 ;;
+            esac
+        }
+        nft() {
+            case "$*" in
+                'list table inet vpsbox') [ "$result" = present ] ;;
+                'list tables')
+                    [ "$result" != unknown ] || return 1
+                    printf 'table inet other\n'
+                    [ "$result" != listed ] || printf 'table inet vpsbox\n' ;;
+                *) return 1 ;;
+            esac
+        }
+        for result in unknown listed present; do
+            if firewall_disable_internal > "$dir/output" 2>&1; then fail "规则表未确认移除：$result"; fi
+            [ -f "$FIREWALL_CONFIG" ] && [ -f "$FIREWALL_STATE_FILE" ] &&
+                [ -f "$FIREWALL_SYSTEMD_UNIT" ] || fail '未确认规则表移除时必须保留管理文件'
+            assert_file_not_contains "$dir/output" '主机防火墙已关闭'
+        done
+        result=absent
+        firewall_disable_internal >/dev/null
+        [ ! -e "$FIREWALL_CONFIG" ] || fail '确认表已不存在后应可重试关闭'
+    )
+}
+
+test_inactive_extra_ports_report_save_failure() {
+    (
+        local output="$TEST_TMP/inactive-save.out"
+        firewall_settle_pending_port_transition() { :; }
+        firewall_load_state() { FW_EXTRA_TCP=443 FW_EXTRA_UDP=53; }
+        firewall_prompt_port() { printf '443\n'; }
+        firewall_control_plane_present() { return 1; }
+        firewall_save_inactive_state() { return 1; }
+        if firewall_remove_extra_port tcp > "$output" 2>&1; then fail '移除额外端口保存失败时应返回失败'; fi
+        assert_file_contains "$output" '额外端口保存失败'
+        assert_file_not_contains "$output" '额外端口已保存'
+        if firewall_clear_extra_ports <<< YES > "$output" 2>&1; then fail '清空额外端口保存失败时应返回失败'; fi
+        assert_file_contains "$output" '额外端口保存失败'
+        assert_file_not_contains "$output" '额外端口已保存'
     )
 }
 
@@ -1900,6 +2030,9 @@ main() {
         test_second_firewall_scan_can_become_noop_before_mutation
         test_firewall_noop_requires_complete_managed_state
         test_firewall_disable_internal_verifies_service_and_live_table
+        test_firewall_disable_requires_confirmed_service_state
+        test_firewall_disable_preserves_files_until_absence_confirmed
+        test_inactive_extra_ports_report_save_failure
         test_extra_port_remove_and_clear_commit_expected_state
         test_lightweight_add_does_not_rescan_docker_or_ssh
         test_additive_transaction_restores_only_config_state_and_live_rules

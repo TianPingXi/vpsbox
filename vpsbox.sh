@@ -28,7 +28,7 @@ APP_NAME="vpsbox"
 VPSBOX_VERSION="v1.0.68"
 # 只从当前仓库下载并识别可执行脚本。
 SCRIPT_URL="https://raw.githubusercontent.com/TianPingXi/vpsbox/main/vpsbox.sh"
-SINGBOX_RELEASE_VERSION="1.14.4"
+SINGBOX_RELEASE_VERSION="1.14.9"
 SINGBOX_VERSION_CACHE_TTL=86400
 SINGBOX_VERSION_FAILURE_TTL=600
 REALITY_POOL_PROBE_TIMEOUT=3
@@ -73,6 +73,7 @@ NODE_TRANSACTION_BACKUP="$NODE_TRANSACTION_DIR/backup"
 NODE_TRANSACTION_STAGE="$NODE_TRANSACTION_DIR/stage"
 SINGBOX_UPDATE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/singbox-update"
 SINGBOX_UPDATE_TRANSACTION_STATE="$SINGBOX_UPDATE_TRANSACTION_DIR/state"
+SINGBOX_UPDATE_TRANSACTION_VERSION=3
 RESOLV_CONF="/etc/resolv.conf"
 RESOLVED_VPSBOX_CONF="/etc/systemd/resolved.conf.d/vpsbox.conf"
 NTP_SOURCES_BEGIN="# BEGIN VPSBOX NTP SOURCES"
@@ -2011,6 +2012,10 @@ install_self_command() {
             fi
             ;;
         *)
+            if [ "$src" = "$CMD_ALIAS_PATH" ] && [ -L "$src" ] &&
+                [ "$(readlink "$src" 2>/dev/null)" = "$CMD_PATH" ]; then
+                src="$CMD_PATH"
+            fi
             [ -f "$src" ] && [ ! -L "$src" ] ||
                 { err "找不到当前 vpsbox 脚本，或脚本路径不安全：$src"; return 1; }
 
@@ -4223,7 +4228,7 @@ prepare_staged_egress_policy() {
     case "$action" in
         on) enabled=true ;;
         off) enabled=false ;;
-        update|inherit) ;;
+        update|inherit|offline-delete) ;;
         ip:default|ip:prefer_ipv4|ip:prefer_ipv6|ip:ipv4_only)
             data="$(jq -c --arg strategy "${action#ip:}" '.ip_strategy=$strategy' <<< "$data")" || return 1 ;;
         *) return 2 ;;
@@ -4235,11 +4240,10 @@ prepare_staged_egress_policy() {
             err "现有节点包含自定义 DNS、路由或非受管入站，无法自动应用出站策略。"; return 1;
         }
     fi
-    if [ "$tags" != '[]' ]; then
+    if [ "$action" != offline-delete ] && { [ "$tags" != '[]' ] || [ "$action" = update ]; }; then
         egress_policy_kernel_supported || { err "请先通过 sing-box 管理更新至 1.14.4 或更高版本。"; return 1; }
     fi
     if [ "$action" = update ] || { [ "$enabled" = true ] && [ "$tags" != '[]' ]; }; then
-        egress_policy_kernel_supported || { err "请先通过 sing-box 管理更新至 1.14.4 或更高版本。"; return 1; }
         if [ -n "$digest" ] && [ "$action" != update ]; then
             rule="$(egress_policy_rule_path "$digest")" || return 1
             node_dir_is_secure "$CONFIG_DIR/rule-set" && validate_egress_rule_digest "$rule" "$digest" || {
@@ -4247,6 +4251,7 @@ prepare_staged_egress_policy() {
             }
             cp -- "$rule" "$stage/egress-rule.srs" || return 1
         else
+            [ "$action" != offline-delete ] || { err "缺少可复用的 CN 规则，无法离线删除节点。"; return 1; }
             build_egress_rules "$stage/egress-rule.srs" || {
                 err "CN 规则下载或原生校验失败，未更改现有策略。"; return 1;
             }
@@ -4303,10 +4308,11 @@ publish_staged_egress_policy() {
 apply_egress_policy() {
     local action="$1" file spec=full active=0 data desired reload=1
     case "$action" in on|off|update|ip:default|ip:prefer_ipv4|ip:prefer_ipv6|ip:ipv4_only) ;; *) return 2 ;; esac
+    # 恢复旧快照可能重新启动已紧急停止的服务，留到下次启动 vpsbox 时处理。
+    require_no_pending_service_transaction || return 1
     command -v jq >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 || {
         err "缺少 jq 或 sha256sum，无法管理节点出站策略。"; return 1
     }
-    recover_pending_node_transaction || return 1
     require_valid_node_state_if_present structural || return 1
     data="$(read_egress_policy_state)" || return 1
     if [[ "$action" == ip:* ]]; then
@@ -4856,6 +4862,28 @@ prepare_node_transaction_store() {
     chmod 700 "$VPSBOX_STATE_DIR"
 }
 
+singbox_update_pending() {
+    local pending="$SINGBOX_UPDATE_TRANSACTION_DIR/pending"
+    [ -e "$pending" ] || [ -L "$pending" ]
+}
+
+node_transaction_pending() {
+    local pending="$NODE_TRANSACTION_DIR/pending"
+    [ -e "$pending" ] || [ -L "$pending" ] || return 1
+    # 兼容提交后清理中断的事务：只有可信的 committed 才能证明无需回滚。
+    ! node_transaction_commit_state
+}
+
+require_no_pending_service_transaction() {
+    if singbox_update_pending; then
+        err "检测到尚未恢复的 sing-box 更新，已取消操作。请排除故障后重新运行 vpsbox 完成恢复。"
+        return 1
+    elif node_transaction_pending; then
+        err "检测到尚未恢复的节点事务，已取消操作。请排除故障后重新运行 vpsbox 完成恢复。"
+        return 1
+    fi
+}
+
 begin_node_transaction() {
     local validation_spec="${1:-full}"
 
@@ -4863,11 +4891,8 @@ begin_node_transaction() {
         full|static|cleanup:ss|cleanup:vless) ;;
         *) return 2 ;;
     esac
+    require_no_pending_service_transaction || return 1
     prepare_node_transaction_store || return 1
-    if [ -e "$NODE_TRANSACTION_DIR/pending" ]; then
-        err "检测到尚未恢复的节点事务，已拒绝开始新操作：$NODE_TRANSACTION_DIR"
-        return 1
-    fi
     if [ -e "$NODE_TRANSACTION_DIR/committed" ] || [ -L "$NODE_TRANSACTION_DIR/committed" ]; then
         node_transaction_commit_state || return 1
         remove_node_transaction_dir || return 1
@@ -5653,14 +5678,29 @@ choose_node_port() {
     done
 }
 
-configured_node_ports_csv() {
-    local exclude_protocol="${1:-}" protocol result=""
+configured_node_protocols() {
+    local protocol config state result=""
 
+    # 只有配置与状态都不存在时才跳过，残缺节点必须由调用者校验。
+    for protocol in vless ss; do
+        config="$(node_config_path "$protocol")" || return 1
+        state="$(node_state_path "$protocol")" || return 1
+        if [ ! -e "$config" ] && [ ! -L "$config" ] &&
+            [ ! -e "$state" ] && [ ! -L "$state" ]; then continue; fi
+        result="${result:+$result,}$protocol"
+    done
+    printf '%s\n' "${result:-none}"
+}
+
+configured_node_ports_csv() {
+    local exclude_protocol="${1:-}" protocol nodes result=""
+
+    nodes="$(configured_node_protocols)" || return 1
     for protocol in ss vless; do
         [ "$protocol" != "$exclude_protocol" ] || continue
-        if load_protocol_state "$protocol" >/dev/null 2>&1; then
-            result="$(csv_add_port "$result" "$PORT")" || return 1
-        fi
+        [[ ",$nodes," == *",$protocol,"* ]] || continue
+        load_protocol_state "$protocol" >/dev/null 2>&1 || return 1
+        result="$(csv_add_port "$result" "$PORT")" || return 1
     done
     printf '%s\n' "$result"
 }
@@ -6254,11 +6294,13 @@ prepare_node_layout_for_write() {
 }
 
 verify_all_node_runtime() {
-    local protocol protocols family
+    local protocol protocols family nodes="${1:-}"
 
     service_is_running || return 1
+    if [ -z "$nodes" ]; then nodes="$(configured_node_protocols)" || return 1; fi
+    [ "$nodes" != none ] || return 1
     for protocol in vless ss; do
-        protocol_visible_exists "$protocol" || continue
+        [[ ",$nodes," == *",$protocol,"* ]] || continue
         load_protocol_state "$protocol" || return 1
         family=any
         if [ "$protocol" = "vless" ]; then
@@ -6270,6 +6312,8 @@ verify_all_node_runtime() {
         fi
         wait_for_port_listener "$PORT" "$protocols" "$family" || return 1
     done
+    # 等待各端口期间服务可能退出，仍有监听不能证明受管进程还在运行。
+    service_is_running
 }
 
 prompt_node_name() {
@@ -6775,7 +6819,7 @@ stop_node_runtime_for_deletion() {
 }
 
 publish_node_deletion() {
-    local protocol="$1" label="$2" config state
+    local protocol="$1" label="$2" singbox_available="${3:-1}" config state
 
     config="$(node_config_path "$protocol")" || return 1
     state="$(node_state_path "$protocol")" || return 1
@@ -6784,8 +6828,8 @@ publish_node_deletion() {
         return 1
     }
     if [ -e "$CONFIG_DIR/vpsbox-egress.json" ]; then
-        if ! refresh_egress_after_node_deletion; then
-            fail_after_node_rollback "删除后的回国限制配置更新失败" "删除前" || true
+        if ! refresh_egress_after_node_deletion "$singbox_available"; then
+            fail_after_node_rollback "删除后的出站策略配置更新失败" "删除前" || true
             return 1
         fi
     fi
@@ -6793,12 +6837,13 @@ publish_node_deletion() {
 }
 
 refresh_egress_after_node_deletion() {
-    local file
+    local file action=inherit
+    [ "$1" -ne 0 ] || action=offline-delete
     prepare_node_stage || return 1
     for file in "$SS_CONFIG_PATH" "$VLESS_CONFIG_PATH"; do
         [ ! -f "$file" ] || cp -- "$file" "$NODE_TRANSACTION_STAGE/configs/${file##*/}" || return 1
     done
-    prepare_staged_egress_policy && publish_staged_egress_policy
+    prepare_staged_egress_policy "$action" && publish_staged_egress_policy
 }
 
 accept_node_deletion_result() {
@@ -6968,7 +7013,7 @@ delete_node_protocol() {
         "$transaction_validation" "$cleanup_mode" "$node_port" "$firewall_drop_udp" || return 1
     stop_node_runtime_for_deletion \
         "$singbox_available" "$node_port" "$node_protocols" || return 1
-    publish_node_deletion "$protocol" "$label" || return 1
+    publish_node_deletion "$protocol" "$label" "$singbox_available" || return 1
     accept_node_deletion_result "$singbox_available" "$cleanup_mode" || return 1
     finish_node_deletion \
         "$label" "$singbox_available" "$cleanup_mode" "$port_unknown"
@@ -7037,6 +7082,24 @@ singbox_update_state_value() {
         [ ! -L "$SINGBOX_UPDATE_TRANSACTION_STATE" ] || return 1
     awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); found=1; exit }
         END { if (!found) exit 1 }' "$SINGBOX_UPDATE_TRANSACTION_STATE"
+}
+
+singbox_update_record_protocols() {
+    local version="$1" state="$SINGBOX_UPDATE_TRANSACTION_STATE"
+    [ -f "$state" ] && [ ! -L "$state" ] || return 1
+
+    # 兼容两种 v2 记录：早期没有协议清单，只能验收现存节点；带清单的仍须严格比对。
+    # v3 起清单必填，无节点也要写 none，不能把缺失、重复或损坏的清单当作旧格式。
+    awk -F= -v version="$version" '
+        $1 == "version" { versions++; header=$0 }
+        $1 == "node_protocols" { entries++; line=$0; protocols=$2 }
+        END {
+            if (versions != 1 || header != "version=" version) exit 1
+            if (version == 2 && !entries) { print "legacy"; exit }
+            if (entries != 1 || line !~ /^node_protocols=(none|vless|ss|vless,ss)$/) exit 1
+            print protocols
+        }
+    ' "$state"
 }
 
 singbox_update_binary_path_allowed() {
@@ -7153,10 +7216,8 @@ singbox_update_metadata_without_backup_valid() {
     [ "$(stat -c '%u:%g' "$SINGBOX_UPDATE_TRANSACTION_DIR" 2>/dev/null || true)" = "0:0" ] ||
         return 1
 
-    case "$(singbox_update_state_value version 2>/dev/null || true)" in
-        1|2) ;;
-        *) return 1 ;;
-    esac
+    # 只有 v1 的旧清理顺序允许在 pending 仍存在时缺少旧二进制。
+    [ "$(singbox_update_state_value version 2>/dev/null)" = 1 ] || return 1
     binary_path="$(singbox_update_state_value binary_path 2>/dev/null || true)"
     old_version="$(singbox_update_state_value old_version 2>/dev/null || true)"
     was_enabled="$(singbox_update_state_value was_enabled 2>/dev/null || true)"
@@ -7192,7 +7253,7 @@ current_singbox_update_binary_usable() {
 }
 
 singbox_update_transaction_valid() {
-    local binary_path old_version was_enabled was_active package_name
+    local version binary_path old_version was_enabled was_active package_name
     local binary_hash package_hash current_hash mode
 
     singbox_update_transaction_dir_valid "$SINGBOX_UPDATE_TRANSACTION_DIR" || return 1
@@ -7216,9 +7277,13 @@ singbox_update_transaction_valid() {
     mode="$(stat -c '%a' "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" 2>/dev/null || true)"
     [ "$mode" = "755" ] || return 1
 
-    case "$(singbox_update_state_value version 2>/dev/null || true)" in
+    version="$(singbox_update_state_value version)" || return 1
+    case "$version" in
         1) ;;
-        2) singbox_update_service_snapshot_valid "$SINGBOX_UPDATE_TRANSACTION_DIR" || return 1 ;;
+        2|3)
+            singbox_update_record_protocols "$version" >/dev/null || return 1
+            singbox_update_service_snapshot_valid "$SINGBOX_UPDATE_TRANSACTION_DIR" || return 1
+            ;;
         *) return 1 ;;
     esac
     binary_path="$(singbox_update_state_value binary_path 2>/dev/null || true)"
@@ -7256,8 +7321,9 @@ singbox_update_transaction_valid() {
 persist_singbox_update_transaction() {
     local binary_path="$1" backup_binary="$2" rollback_package="$3" old_version="$4"
     local was_enabled="$5" was_active="$6" package_name package_hash="none"
-    local binary_hash tmp_dir require_managed="${7:-0}"
+    local binary_hash tmp_dir require_managed="${7:-0}" node_protocols
 
+    node_protocols="$(configured_node_protocols)" || return 1
     command -v sha256sum >/dev/null 2>&1 || return 1
     [ ! -L "$VPSBOX_STATE_DIR" ] && [ ! -L "$SINGBOX_UPDATE_TRANSACTION_DIR" ] || return 1
     mkdir -p "$VPSBOX_STATE_DIR" || return 1
@@ -7296,11 +7362,12 @@ persist_singbox_update_transaction() {
         return 1
     fi
     if ! {
-        printf 'version=2\n'
+        printf 'version=%s\n' "$SINGBOX_UPDATE_TRANSACTION_VERSION"
         printf 'binary_path=%s\n' "$binary_path"
         printf 'old_version=%s\n' "$old_version"
         printf 'was_enabled=%s\n' "$was_enabled"
         printf 'was_active=%s\n' "$was_active"
+        printf 'node_protocols=%s\n' "$node_protocols"
         printf 'package_name=%s\n' "$package_name"
         printf 'binary_sha256=%s\n' "$binary_hash"
         printf 'package_sha256=%s\n' "$package_hash"
@@ -7318,10 +7385,32 @@ persist_singbox_update_transaction() {
     fi
 }
 
+verify_singbox_update_nodes() {
+    local was_active="$1" require_managed="$2" expected current
+    local format_version="${3:-$SINGBOX_UPDATE_TRANSACTION_VERSION}"
+
+    current="$(configured_node_protocols)" || return 1
+    expected="$(singbox_update_record_protocols "$format_version")" || {
+        err "无法读取 sing-box 更新前的节点协议清单。"
+        return 1
+    }
+    if [ "$expected" != legacy ] && [ "$current" != "$expected" ]; then
+        err "当前节点协议与 sing-box 更新前不一致。"
+        return 1
+    fi
+    if [ "$current" = none ]; then
+        [ "$require_managed" = 0 ]
+        return
+    fi
+    require_valid_node_state_if_present || return 1
+    [ "$was_active" = 0 ] || [ "$require_managed" = 0 ] || verify_all_node_runtime "$current"
+}
+
 restore_singbox_update_backup() {
     local binary_path="$1" backup_binary="$2" backup_dir="$3"
     local was_enabled="$4" was_active="$5"
     local rollback_package="${6:-}" old_version="${7:-}"
+    local format_version="${8:-$SINGBOX_UPDATE_TRANSACTION_VERSION}"
     local failed=0 package_state_may_differ=0 require_vpsbox_process=0
     local package_restored=0 binary_ready=0 service_ready=1
 
@@ -7386,6 +7475,11 @@ restore_singbox_update_backup() {
         err "旧 sing-box 二进制已恢复，但原服务状态恢复失败。"
         failed=1
     fi
+    if [ "$failed" -eq 0 ] && [ "$backup_dir" = "$SINGBOX_UPDATE_TRANSACTION_DIR" ] &&
+        ! verify_singbox_update_nodes "$was_active" "$require_vpsbox_process" "$format_version"; then
+        err "旧 sing-box 已恢复，但受管节点完整性或监听验收失败。"
+        failed=1
+    fi
 
     if [ "$failed" -ne 0 ]; then
         # 更新失败时保留本地二进制备份，避免包管理器处于异常状态后失去最后恢复副本。
@@ -7400,6 +7494,7 @@ restore_singbox_update_backup() {
 
 recover_pending_singbox_update() {
     local binary_path current_version old_version was_enabled was_active package_name rollback_package=""
+    local version
 
     [ -e "$SINGBOX_UPDATE_TRANSACTION_DIR" ] || return 0
     [ -d "$SINGBOX_UPDATE_TRANSACTION_DIR" ] &&
@@ -7414,7 +7509,7 @@ recover_pending_singbox_update() {
     if [ ! -e "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" ] &&
         [ ! -L "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" ]; then
         # 只有历史 v1 的清理顺序可能留下 pending 而丢失 old-binary。
-        # v2 缺失任何必要恢复材料时不得把它当作已完成更新的清理残留。
+        # v2 及后续格式缺失旧二进制时必须保留现场。
         [ "$(singbox_update_state_value version 2>/dev/null || true)" = 1 ] || {
             err "sing-box 更新的旧二进制缺失，事务记录已保留。"
             return 1
@@ -7443,7 +7538,9 @@ recover_pending_singbox_update() {
         err "sing-box 更新恢复记录未通过完整性检查，已保留：$SINGBOX_UPDATE_TRANSACTION_DIR"
         return 1
     }
-    if [ "$(singbox_update_state_value version)" = 1 ]; then
+    # 仅启动恢复读取已验证的历史格式。本次更新和即时回滚始终按 v3 验收。
+    version="$(singbox_update_state_value version)" || return 1
+    if [ "$version" = 1 ]; then
         err "旧版 sing-box 更新事务没有原服务定义快照，无法确认完整恢复；请人工处理，备份已保留：$SINGBOX_UPDATE_TRANSACTION_DIR"
         return 1
     fi
@@ -7459,7 +7556,7 @@ recover_pending_singbox_update() {
     if ! restore_singbox_update_backup \
         "$binary_path" "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" \
         "$SINGBOX_UPDATE_TRANSACTION_DIR" "$was_enabled" "$was_active" \
-        "$rollback_package" "$old_version"; then
+        "$rollback_package" "$old_version" "$version"; then
         err "sing-box 旧版本未能完整恢复，事务记录已保留：$SINGBOX_UPDATE_TRANSACTION_DIR"
         return 1
     fi
@@ -7738,12 +7835,17 @@ install_and_accept_singbox_update() {
         fail_singbox_update_with_rollback "新版 sing-box 未能恢复原服务状态，正在恢复旧二进制。"
         return 1
     fi
+    if ! verify_singbox_update_nodes "$was_active" "$had_nodes"; then
+        fail_singbox_update_with_rollback "新版 sing-box 节点完整性或监听验收失败，正在恢复旧二进制和原服务状态。"
+        return 1
+    fi
 }
 
 update_singbox() {
     local binary_path="" old_version="" backup_dir=""
     local was_active=0 was_enabled=0 had_nodes=0 should_update=0
 
+    require_no_pending_service_transaction || return 1
     prepare_singbox_update_inputs \
         binary_path old_version had_nodes should_update || return 1
     [ "$should_update" -eq 1 ] || return 0
@@ -10757,7 +10859,7 @@ ssh_socket_activation_enabled_or_active() {
 }
 
 choose_ssh_target_port() {
-    local input confirm docker_ports status
+    local input confirm docker_ports node_ports status
 
     command -v ss >/dev/null 2>&1 || {
         err "缺少 ss，无法可靠检查 SSH 端口占用。"
@@ -10772,11 +10874,19 @@ choose_ssh_target_port() {
         err "无法可靠读取 Docker 已发布端口，已取消 SSH 端口选择。"
         return 1
     }
+    node_ports="$(configured_node_ports_csv)" || {
+        err "无法可靠读取受管节点端口，已取消 SSH 端口选择。"
+        return 1
+    }
 
     while true; do
-        read -r -p "请输入新 SSH 端口（1-65535，留空默认 23333）: " input || return 1
+        read -r -p "请输入新 SSH 端口（1-65535，留空默认 23333）: " input || return 2
         input="${input:-23333}"
         is_valid_port "$input" || { err "端口必须是 1-65535 的整数。"; continue; }
+        if csv_contains_port "$node_ports" "$input"; then
+            err "端口 $input 已被受管节点使用，请更换。"
+            continue
+        fi
         if port_is_effective_ssh_port "$input"; then
             status=0
         else
@@ -10803,7 +10913,7 @@ choose_ssh_target_port() {
         if [ "$input" -lt 1024 ]; then
             if ! read -r -p "端口 $input 属于特权端口，输入 YES 确认使用: " confirm; then
                 info "输入已结束，已取消修改。"
-                return 1
+                return 2
             fi
             [ "$confirm" = "YES" ] || continue
         fi
@@ -11291,7 +11401,11 @@ apply_ssh_port_change() {
         err "请先通过控制台处理 ssh.socket/sshd.socket，或关闭 socket activation 后重试。"
         return 1
     fi
-    new_port="$(choose_ssh_target_port)" || { info "已取消。"; return 0; }
+    new_port="$(choose_ssh_target_port)" || {
+        [ "$?" -eq 2 ] || return 1
+        info "已取消。"
+        return 0
+    }
     SSH_TARGET_PORT="$new_port"
 
     if ssh_effective_ports_match_target; then
@@ -11731,7 +11845,7 @@ fail_ssh_runtime_transaction() {
 }
 
 restore_ssh_port_to_22() {
-    local confirm original_ports retired_ports docker_ports status
+    local confirm original_ports retired_ports docker_ports node_ports status
     local vpsbox_firewall_active=0
 
     if ! sshd_binary >/dev/null 2>&1; then
@@ -11751,6 +11865,14 @@ restore_ssh_port_to_22() {
         return 1
     }
 
+    node_ports="$(configured_node_ports_csv)" || {
+        err "无法可靠读取受管节点端口，已取消 SSH 端口恢复。"
+        return 1
+    }
+    if csv_contains_port "$node_ports" 22; then
+        err "TCP 22 已被受管节点使用，无法恢复 SSH 端口。"
+        return 1
+    fi
     SSH_TARGET_PORT=22
     if port_is_effective_ssh_port 22; then
         :
@@ -12481,14 +12603,21 @@ bbr_fq_runtime_is_current() {
 repair_bbr_fq_runtime() {
     local old_cc old_fq
 
-    old_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-    old_fq="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+    if ! old_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" ||
+        ! old_fq="$(sysctl -n net.core.default_qdisc 2>/dev/null)" ||
+        [ -z "$old_cc" ] || [ -z "$old_fq" ]; then
+        err "无法读取当前 BBR + fq 运行参数，已取消修复。"
+        return 1
+    fi
     if ! modprobe tcp_bbr >/dev/null 2>&1 ||
         ! modprobe sch_fq >/dev/null 2>&1 ||
         ! sysctl -p "$BBR_CONF" >/dev/null 2>&1 ||
         ! bbr_fq_runtime_is_current; then
-        [ -n "$old_cc" ] && sysctl -w "net.ipv4.tcp_congestion_control=$old_cc" >/dev/null 2>&1 || true
-        [ -n "$old_fq" ] && sysctl -w "net.core.default_qdisc=$old_fq" >/dev/null 2>&1 || true
+        if restore_bbr_runtime_values "$old_cc" "$old_fq"; then
+            err "BBR + fq 运行参数修复失败，已恢复修改前的运行参数。"
+        else
+            err "BBR + fq 运行参数修复失败，无法确认已完整恢复。请检查 tcp_congestion_control 和 default_qdisc。"
+        fi
         return 1
     fi
 }
@@ -12605,10 +12734,7 @@ enable_bbr_fq() {
             return 0
         fi
         info "BBR + fq 持久化配置已存在，正在轻量修复运行参数..."
-        if ! repair_bbr_fq_runtime; then
-            err "BBR + fq 运行参数修复失败，已恢复修改前的运行参数。"
-            return 1
-        fi
+        repair_bbr_fq_runtime || return 1
         info "当前 BBR：$(bbr_state)"
         info "当前 fq：$(fq_state)"
         return 0
@@ -12996,23 +13122,24 @@ firewall_service_active() {
     fi
 }
 
+firewall_confirm_table_absent() {
+    local tables
+    tables="$(nft list tables 2>/dev/null)" || return 1
+    awk '
+        $1 == "table" && $2 == "inet" && $3 == "vpsbox" { found=1 }
+        END { exit (found ? 1 : 0) }
+    ' <<< "$tables"
+}
+
 firewall_snapshot_runtime_state() {
     local output_var="$1" table_file="$2"
-    local state tables
+    local state
 
     if nft list table inet vpsbox > "$table_file" 2>/dev/null; then
         state="present"
     else
         rm -f "$table_file" || return 1
-        tables="$(nft list tables 2>/dev/null)" || return 1
-        if awk '
-            $1 == "table" && $2 == "inet" && $3 == "vpsbox" {
-                found=1
-            }
-            END { exit !found }
-        ' <<< "$tables"; then
-            return 1
-        fi
+        firewall_confirm_table_absent || return 1
         state="absent"
     fi
     printf -v "$output_var" '%s' "$state"
@@ -13062,7 +13189,7 @@ firewall_snapshot_service_state() {
             esac
         else
             case "$probe" in
-                inactive|failed|unknown) state="inactive" ;;
+                inactive|failed) state="inactive" ;;
                 *) return 1 ;;
             esac
         fi
@@ -16606,7 +16733,7 @@ firewall_commit_port_state() {
     if firewall_control_plane_present; then
         firewall_apply_desired_state "$FW_EXTRA_TCP" "$FW_EXTRA_UDP"
     else
-        firewall_save_inactive_state
+        firewall_save_inactive_state || { err "额外端口保存失败。"; return 1; }
         info "额外端口已保存；启用主机防火墙时会自动使用。"
     fi
 }
@@ -16723,33 +16850,34 @@ EOF
 }
 
 firewall_disable_internal() {
-    local failed=0
+    local service_state persistence_state
 
     firewall_settle_pending_port_transition || return 1
     firewall_recover_pending_rollbacks || return 1
-    if firewall_control_plane_present && ! command -v nft >/dev/null 2>&1; then
-        err "缺少 nft 命令，无法确认并删除当前 vpsbox 规则表。"
-        return 1
-    fi
-    if is_systemd; then
-        systemctl disable --now "$FIREWALL_SERVICE_NAME" >/dev/null 2>&1 || true
-        systemctl is-active --quiet "$FIREWALL_SERVICE_NAME" 2>/dev/null && failed=1
-        systemctl is-enabled --quiet "$FIREWALL_SERVICE_NAME" 2>/dev/null && failed=1
-    elif [ "$OS" = "alpine" ]; then
-        rc-service "$FIREWALL_SERVICE_NAME" stop >/dev/null 2>&1 || true
-        rc-update del "$FIREWALL_SERVICE_NAME" default >/dev/null 2>&1 || true
-        rc-service "$FIREWALL_SERVICE_NAME" status >/dev/null 2>&1 && failed=1
-        { [ -e "$FIREWALL_OPENRC_RUNLEVELS_DIR/default/$FIREWALL_SERVICE_NAME" ] ||
-            [ -L "$FIREWALL_OPENRC_RUNLEVELS_DIR/default/$FIREWALL_SERVICE_NAME" ]; } && failed=1
+    if firewall_control_plane_present; then
+        command -v nft >/dev/null 2>&1 || {
+            err "缺少 nft 命令，无法确认并删除当前 vpsbox 规则表。"
+            return 1
+        }
+        if is_systemd; then
+            systemctl disable --now "$FIREWALL_SERVICE_NAME" >/dev/null 2>&1 || true
+        elif [ "$OS" = "alpine" ]; then
+            rc-service "$FIREWALL_SERVICE_NAME" stop >/dev/null 2>&1 || true
+            rc-update del "$FIREWALL_SERVICE_NAME" default >/dev/null 2>&1 || true
+        fi
+        if ! firewall_snapshot_service_state service_state || [ "$service_state" != inactive ] ||
+            ! firewall_snapshot_persistence_state persistence_state || [ "$persistence_state" != disabled ]; then
+            err "无法确认防火墙服务已停止且自启已关闭，已保留管理文件便于重试。"
+            return 1
+        fi
     fi
     if command -v nft >/dev/null 2>&1; then
         nft delete table inet vpsbox >/dev/null 2>&1 || true
-        nft list table inet vpsbox >/dev/null 2>&1 && failed=1
+        if nft list table inet vpsbox >/dev/null 2>&1 || ! firewall_confirm_table_absent; then
+            err "无法确认 inet vpsbox 规则表已删除，已保留管理文件便于重试。"
+            return 1
+        fi
     fi
-    [ "$failed" -eq 0 ] || {
-        err "无法完整停止防火墙服务或删除 inet vpsbox 规则表，已保留管理文件便于重试。"
-        return 1
-    }
     if ! rm -f "$FIREWALL_CONFIG" "$FIREWALL_STATE_FILE" \
         "$FIREWALL_SYSTEMD_UNIT" "$FIREWALL_OPENRC_SERVICE"; then
         err "防火墙已停止，但管理文件删除失败。"
@@ -17382,6 +17510,7 @@ uninstall_all() {
     local has_singbox=0
     local has_firewall=0
 
+    require_no_pending_service_transaction || return 1
     echo "此操作会卸载 vpsbox 管理命令。"
     echo "默认不会删除 sing-box，也不会删除节点配置。"
     echo "如有已记录的系统设置，卸载前可选择恢复。"
@@ -18147,6 +18276,7 @@ verify_current_node_runtime() {
 }
 
 start_service_action() {
+    require_no_pending_service_transaction || return 1
     if ! node_core_artifacts_present && ! node_exists; then
         warn "当前没有节点配置，请先创建节点。"
         return 0
@@ -18194,6 +18324,7 @@ start_service_action() {
 }
 
 restart_service_action() {
+    require_no_pending_service_transaction || return 1
     if ! node_core_artifacts_present && ! node_exists; then
         warn "当前没有节点配置，请先创建节点。"
         return 0
@@ -18220,8 +18351,17 @@ restart_service_action() {
 }
 
 stop_service_action() {
-    local failed=0
+    local failed=0 pending=""
 
+    # 保留紧急停服入口，不改写事务开始前的服务快照。
+    if singbox_update_pending; then
+        pending="sing-box 更新"
+    elif node_transaction_pending; then
+        pending="节点事务"
+    fi
+    if [ -n "$pending" ]; then
+        warn "${pending}尚未恢复。紧急停服不会改写原服务快照，若操作前服务正在运行，下次运行 vpsbox 恢复时可能重新启动该服务。"
+    fi
     service_stop || failed=1
     stop_singbox_config_processes || failed=1
     if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
