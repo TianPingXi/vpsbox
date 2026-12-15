@@ -100,6 +100,8 @@ FIREWALL_SERVICE_NAME="vpsbox-firewall"
 FIREWALL_OPENRC_RUNLEVELS_DIR="/etc/runlevels"
 FIREWALL_ROLLBACK_SECONDS=90
 FIREWALL_ROLLBACK_DIR="$VPSBOX_STATE_DIR/firewall-rollbacks"
+FW_DEFAULT_TCP="80,443,8443"
+FW_DEFAULT_TCP_MARKER="# vpsbox default TCP: $FW_DEFAULT_TCP"
 PACKAGE_CONNECT_TIMEOUT=15
 PACKAGE_UPDATE_TIMEOUT=120
 PACKAGE_INSTALL_TIMEOUT=600
@@ -181,8 +183,9 @@ VPSBOX_UPDATE_STARTUP_CONFIRMED=0
 VPSBOX_UPDATE_WATCHDOG_PID=""
 VPSBOX_UPDATE_WATCHDOG_DIR=""
 
-# FW_* 是防火墙模块的一次内存快照：先由加载/探测函数重置并填充，
+# 下列 FW_* 是防火墙模块的一次内存快照：先由加载/探测函数重置并填充，
 # 再由计算、展示和渲染函数消费，不应跨两次防火墙操作缓存。
+FW_INPUT_DEFAULT_TCP=""
 FW_EXTRA_TCP=""
 FW_EXTRA_UDP=""
 FW_SSH_PORTS=""
@@ -11382,6 +11385,30 @@ apply_ssh_port_target_transaction() {
     return 0
 }
 
+ssh_retired_ports_hint() {
+    local retired_ports="$1" firewall_active="$2" port defaults="" others=""
+    local IFS=,
+
+    [ -n "$retired_ports" ] || return 0
+    if [ "$firewall_active" -eq 1 ]; then
+        # 旧版防火墙也会在下次一键更新时启用默认端口，不能承诺更新后会关闭它们。
+        for port in $retired_ports; do
+            if csv_contains_port "$FW_DEFAULT_TCP" "$port"; then
+                defaults+="${defaults:+,}$port"
+            else
+                others+="${others:+,}$port"
+            fi
+        done
+        if [ -n "$defaults" ]; then
+            warn "旧端口（$defaults）属于默认放行的 TCP 端口，更新 vpsbox 防火墙后仍会放行。"
+        fi
+        if [ -n "$others" ]; then
+            warn "确认 TCP $SSH_TARGET_PORT 可以登录后，请在新 SSH 会话再次更新 vpsbox 防火墙，并核对旧端口（$others）的放行情况。"
+        fi
+    fi
+    warn "确认 TCP $SSH_TARGET_PORT 可以登录后，请检查旧端口（$retired_ports）是否仍有其他用途，再按需关闭厂商安全组或其他外部防火墙中的对应规则。"
+}
+
 apply_ssh_port_change() {
     local confirm new_port original_ports retired_ports
     local vpsbox_firewall_active=0
@@ -11451,14 +11478,7 @@ apply_ssh_port_change() {
     info "SSH 端口已修改为 $SSH_TARGET_PORT。"
     warn "不要关闭当前 SSH 窗口。"
     warn "请另开一个新窗口测试：ssh -p $SSH_TARGET_PORT root@你的服务器IP"
-    if [ -n "$retired_ports" ]; then
-        if [ "$vpsbox_firewall_active" -eq 1 ]; then
-            warn "确认新端口可以登录后，请在新 SSH 会话再次更新 vpsbox 防火墙，以移除可能因旧会话暂时保留的端口（$retired_ports）。"
-            warn "如果厂商安全组仍放行旧端口（$retired_ports），届时也可在厂商面板关闭。"
-        else
-            warn "确认新端口可以登录后，再在商家安全组或其他外部防火墙关闭旧端口（$retired_ports）。"
-        fi
-    fi
+    ssh_retired_ports_hint "$retired_ports" "$vpsbox_firewall_active"
 }
 
 ssh_port_change_firewall_hint() {
@@ -11928,14 +11948,7 @@ restore_ssh_port_to_22() {
     apply_ssh_port_target_transaction "$original_ports" || return 1
     info "SSH 端口已恢复为 22，其他 SSH 配置未修改。"
     warn "不要关闭当前 SSH 窗口，请另开新窗口测试 TCP 22 登录。"
-    if [ -n "$retired_ports" ]; then
-        if [ "$vpsbox_firewall_active" -eq 1 ]; then
-            warn "确认 TCP 22 可以登录后，请在新 SSH 会话再次更新 vpsbox 防火墙，以移除暂时保留的旧端口（$retired_ports）。"
-            warn "如果厂商安全组仍放行旧端口（$retired_ports），届时也可在厂商面板关闭。"
-        else
-            warn "确认 TCP 22 可以登录后，再在商家安全组或其他外部防火墙关闭旧端口（$retired_ports）。"
-        fi
-    fi
+    ssh_retired_ports_hint "$retired_ports" "$vpsbox_firewall_active"
 }
 
 ssh_port_change_menu() {
@@ -14342,17 +14355,34 @@ firewall_detect_docker_ports_for_update() {
     esac
 }
 
+firewall_config_default_tcp() {
+    # 兼容旧配置：三个端口也可能来自当时的监听或节点。只认完整更新写入的策略标记，
+    # 避免升级脚本后由 SSH、节点同步或额外端口操作悄悄开启默认端口。
+    [ -f "$FIREWALL_CONFIG" ] && [ ! -L "$FIREWALL_CONFIG" ] || return 1
+    if grep -Fxq "$FW_DEFAULT_TCP_MARKER" "$FIREWALL_CONFIG"; then
+        printf '%s\n' "$FW_DEFAULT_TCP"
+    else
+        [ "$?" -eq 1 ]
+    fi
+}
+
 firewall_detect_allowed_ports() {
     local docker_phase="${1:-strict}" known_tcp known_udp
 
+    case "${2:-default}" in
+        default) FW_INPUT_DEFAULT_TCP="$FW_DEFAULT_TCP" ;;
+        preserve) FW_INPUT_DEFAULT_TCP="$(firewall_config_default_tcp)" || return 1 ;;
+        *) return 2 ;;
+    esac
     firewall_detect_managed_ports || return 1
     firewall_detect_docker_ports_for_update "$docker_phase" || return $?
     firewall_detect_public_listeners || return 1
-    known_tcp="$(merge_port_csv "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_DOCKER_PUBLIC_TCP" "$FW_EXTRA_TCP")" || return 1
+    known_tcp="$(merge_port_csv "$FW_INPUT_DEFAULT_TCP" "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_DOCKER_PUBLIC_TCP" "$FW_EXTRA_TCP")" || return 1
     known_udp="$(merge_port_csv "$FW_NODE_UDP" "$FW_DOCKER_PUBLIC_UDP" "$FW_EXTRA_UDP")" || return 1
     FW_OTHER_PUBLIC_TCP="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")" || return 1
     FW_OTHER_PUBLIC_UDP="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")" || return 1
-    FW_ALLOWED_TCP="$(merge_port_csv "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_PUBLIC_TCP" "$FW_EXTRA_TCP")" || return 1
+    # 默认端口只用于主机 input，不能并入同时放行 DNAT 转发的额外端口集合。
+    FW_ALLOWED_TCP="$(merge_port_csv "$FW_INPUT_DEFAULT_TCP" "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_PUBLIC_TCP" "$FW_EXTRA_TCP")" || return 1
     FW_ALLOWED_UDP="$(merge_port_csv "$FW_NODE_UDP" "$FW_PUBLIC_UDP" "$FW_EXTRA_UDP")" || return 1
 }
 
@@ -14387,8 +14417,11 @@ firewall_write_config() {
     proxy6_tcp="$(printf '%s' "$FW_DOCKER_PROXY6_TCP" | sed 's/,/, /g')"
     proxy6_udp="$(printf '%s' "$FW_DOCKER_PROXY6_UDP" | sed 's/,/, /g')"
     # --- BEGIN GENERATED TEMPLATE: nftables managed table ---
-    cat > "$dest" <<'EOF'
-# Managed by vpsbox. Replace only the dedicated table; never flush the global ruleset.
+    printf '%s\n' '# Managed by vpsbox. Replace only the dedicated table; never flush the global ruleset.' > "$dest" || return 1
+    if [ -n "$FW_INPUT_DEFAULT_TCP" ]; then
+        printf '%s\n' "$FW_DEFAULT_TCP_MARKER" >> "$dest" || return 1
+    fi
+    cat >> "$dest" <<'EOF'
 delete table inet vpsbox
 
 table inet vpsbox {
@@ -15463,6 +15496,7 @@ firewall_show_port_summary() {
     cat <<EOF
 ----------------------------------------
  即将应用主机防火墙
+ 默认 TCP：${FW_INPUT_DEFAULT_TCP:--}
  SSH TCP：${FW_SSH_PORTS:--}
  节点 TCP：${FW_NODE_TCP:--}
  节点 UDP：${FW_NODE_UDP:--}
@@ -15478,7 +15512,7 @@ firewall_show_port_summary() {
 ----------------------------------------
 EOF
     if [ "$FW_DOCKER_HOST_NETWORK" = "1" ]; then
-        warn "检测到 host 网络模式容器；当前公网监听已自动纳入，未启动服务请通过额外端口提前放行。"
+        warn "检测到 host 网络模式容器，当前公网监听已自动纳入。未启动的服务如需其他端口，可通过额外端口提前放行。"
     fi
     if [ "$FW_DOCKER_DYNAMIC_PORT" = "1" ]; then
         warn "检测到尚未确定的 Docker 随机发布端口；容器启动后请重新更新防火墙。"
@@ -15514,7 +15548,7 @@ apply_firewall_extra_port_override() {
 }
 
 refresh_firewall_apply_desired_state() {
-    local phase="$1" override_extra_ports="$2"
+    local phase="$1" override_extra_ports="$2" default_policy=default
     local requested_extra_tcp="$3" requested_extra_udp="$4" detect_status
 
     if firewall_load_state; then
@@ -15528,7 +15562,8 @@ refresh_firewall_apply_desired_state() {
     apply_firewall_extra_port_override \
         "$override_extra_ports" "$requested_extra_tcp" "$requested_extra_udp"
     [ "$phase" != initial ] || FW_DOCKER_STOPPED_IGNORED=0
-    if firewall_detect_allowed_ports "$phase"; then
+    [ "$override_extra_ports" -eq 0 ] || default_policy=preserve
+    if firewall_detect_allowed_ports "$phase" "$default_policy"; then
         return 0
     else
         detect_status=$?
@@ -15761,7 +15796,7 @@ firewall_sync_active_config() {
     firewall_active_config_ready_for_sync || return 1
     [ -f "$FIREWALL_CONFIG" ] || return 0
     firewall_load_state || return 1
-    firewall_detect_allowed_ports || return 1
+    firewall_detect_allowed_ports strict preserve || return 1
     FW_ALLOWED_TCP="$(merge_port_csv "$FW_ALLOWED_TCP" "$temporary_tcp")" || return 1
     FW_ALLOWED_UDP="$(merge_port_csv "$FW_ALLOWED_UDP" "$temporary_udp")" || return 1
     tmp="$(mktemp "$RUNTIME_DIR/firewall-refresh.XXXXXX")" || return 1
@@ -16270,7 +16305,7 @@ firewall_replace_input_direct_ports() {
 
 firewall_sync_target_ports() {
     local add_tcp="${1:-}" add_udp="${2:-}" drop_tcp="${3:-}" drop_udp="${4:-}"
-    local quiet="${5:-0}" direct_tcp direct_udp next_tcp next_udp work_dir
+    local quiet="${5:-0}" default_tcp direct_tcp direct_udp next_tcp next_udp work_dir
 
     firewall_active_config_ready_for_sync || return 1
     [ -f "$FIREWALL_CONFIG" ] || return 0
@@ -16292,7 +16327,8 @@ firewall_sync_target_ports() {
     next_tcp="$(subtract_port_csv "$next_tcp" "$drop_tcp")" || return 1
     next_udp="$(subtract_port_csv "$next_udp" "$drop_udp")" || return 1
     # 当前受管来源始终优先于删除列表，避免同端口重建或端口复用时误删有效规则。
-    next_tcp="$(merge_port_csv "$next_tcp" "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_EXTRA_TCP")" || return 1
+    default_tcp="$(firewall_config_default_tcp)" || return 1
+    next_tcp="$(merge_port_csv "$next_tcp" "$default_tcp" "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_EXTRA_TCP")" || return 1
     next_udp="$(merge_port_csv "$next_udp" "$FW_NODE_UDP" "$FW_EXTRA_UDP")" || return 1
     [ -n "$next_tcp" ] || {
         err "目标端口更新会移除全部 TCP 入站端口，已拒绝应用。"
@@ -16711,7 +16747,7 @@ firewall_view_rules() {
 ========================================
 EOF
     if [ "$runtime_state" = "运行中" ]; then
-        echo "说明：以上端口直接读取自当前 nftables 规则；新增服务后需执行 [1] 才会放行。"
+        echo "说明：以上端口直接读取自当前 nftables 规则。新增服务使用未放行端口时，请执行 [1] 更新。"
     else
         echo "说明：当前没有正在生效的 vpsbox 防火墙规则；NAT 映射和商家安全组需单独设置。"
     fi
@@ -16902,10 +16938,15 @@ firewall_disable() {
 firewall_menu() {
     local opt ssh_ports node_tcp node_udp docker_tcp docker_udp public_tcp public_udp protocol
     local ssh_known node_tcp_known node_udp_known docker_tcp_known docker_udp_known known_tcp known_udp
+    local default_tcp_label
 
     firewall_settle_pending_port_transition || return 1
     while true; do
         firewall_load_state || return 1
+        default_tcp_label="$FW_DEFAULT_TCP"
+        if [ ! -f "$FIREWALL_CONFIG" ] || [ -z "$(firewall_config_default_tcp)" ]; then
+            default_tcp_label+="（执行 [1] 后生效）"
+        fi
         ssh_ports="$(ssh_effective_ports_csv 2>/dev/null || echo "-")"
         node_tcp="-"
         node_udp="-"
@@ -16940,7 +16981,7 @@ firewall_menu() {
             node_udp_known="$(normalize_port_csv "$node_udp" 2>/dev/null || true)"
             docker_tcp_known="$(normalize_port_csv "$docker_tcp" 2>/dev/null || true)"
             docker_udp_known="$(normalize_port_csv "$docker_udp" 2>/dev/null || true)"
-            known_tcp="$(merge_port_csv "$ssh_known" "$node_tcp_known" "$docker_tcp_known" "$FW_EXTRA_TCP")"
+            known_tcp="$(merge_port_csv "$FW_DEFAULT_TCP" "$ssh_known" "$node_tcp_known" "$docker_tcp_known" "$FW_EXTRA_TCP")"
             known_udp="$(merge_port_csv "$node_udp_known" "$docker_udp_known" "$FW_EXTRA_UDP")"
             public_tcp="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")"
             public_udp="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")"
@@ -16957,6 +16998,7 @@ firewall_menu() {
  防火墙：$(firewall_runtime_state)
  开机加载：$(firewall_persistence_state)
 ----------------------------------------
+ 默认 TCP：$default_tcp_label
  SSH TCP：$ssh_ports
  节点 TCP：$node_tcp
  节点 UDP：$node_udp
@@ -17290,7 +17332,7 @@ self_check_access_security() {
             check_fail "防火墙自启" "未正常启用"
         fi
         if firewall_config_matches_expected >/dev/null 2>&1; then
-            check_ok "防火墙端口" "与 SSH/节点/Docker/公网监听状态一致"
+            check_ok "防火墙端口" "与默认端口、SSH、节点、Docker、公网监听及额外端口一致"
         else
             check_fail "防火墙端口" "配置已过期，请执行防火墙更新"
         fi

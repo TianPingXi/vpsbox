@@ -278,14 +278,14 @@ test_allowed_ports_merge_known_public_docker_and_extra_sources() {
         firewall_detect_allowed_ports
         assert_eq '80,443,8080,8443,23333,31423,43333' "$FW_ALLOWED_TCP" "TCP 应合并两种节点及其他放行来源"
         assert_eq '443,5353,31423' "$FW_ALLOWED_UDP" "UDP 应合并所有放行来源"
-        assert_eq '80,443' "$FW_OTHER_PUBLIC_TCP" "其他公网 TCP 应扣除已分类来源"
+        assert_eq '' "$FW_OTHER_PUBLIC_TCP" "其他公网 TCP 应扣除默认端口及已分类来源"
         assert_eq '443' "$FW_OTHER_PUBLIC_UDP" "其他公网 UDP 应扣除节点与额外端口"
     )
 }
 
 test_stopped_public_service_is_removed_unless_extra() {
     (
-        local detected_tcp='80' detected_udp='443'
+        local detected_tcp='80,8081' detected_udp='443'
         FW_EXTRA_TCP='8443'
         FW_EXTRA_UDP='5353'
         ssh_effective_ports_csv() { printf '%s\n' 23333; }
@@ -303,14 +303,97 @@ test_stopped_public_service_is_removed_unless_extra() {
         }
 
         firewall_detect_allowed_ports
-        assert_eq '80,8443,23333' "$FW_ALLOWED_TCP" "运行中的公网服务应自动放行"
+        assert_eq '80,443,8081,8443,23333' "$FW_ALLOWED_TCP" "运行中的公网服务应自动放行"
+        assert_eq '8081' "$FW_OTHER_PUBLIC_TCP"
         assert_eq '443,5353' "$FW_ALLOWED_UDP" "运行中的公网 UDP 服务应自动放行"
 
         detected_tcp=''
         detected_udp=''
         firewall_detect_allowed_ports
-        assert_eq '8443,23333' "$FW_ALLOWED_TCP" "停止的普通服务应在下次完整更新移除"
+        assert_eq '80,443,8443,23333' "$FW_ALLOWED_TCP" "只应移除已停止的普通服务，保留默认端口"
         assert_eq '5353' "$FW_ALLOWED_UDP" "额外 UDP 应在服务停止后继续保留"
+    )
+}
+
+test_default_tcp_only_applies_to_host_input() {
+    (
+        local dir="$TEST_TMP/default-tcp"
+        mkdir -p "$dir"
+        FIREWALL_CONFIG="$dir/firewall.nft"
+        firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+        firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+        firewall_detect_docker_ports() { :; }
+        firewall_detect_public_listeners() { FW_PUBLIC_TCP=''; FW_PUBLIC_UDP=''; }
+
+        refresh_firewall_apply_desired_state initial 0 '' ''
+        assert_eq '22,80,443,8443' "$FW_ALLOWED_TCP"
+        assert_eq '' "$FW_ALLOWED_UDP"
+        firewall_show_port_summary > "$dir/summary"
+        assert_file_contains "$dir/summary" '默认 TCP：80,443,8443'
+        firewall_write_state_file "$dir/firewall.env"
+        assert_file_contains "$dir/firewall.env" '^EXTRA_TCP_PORTS=$'
+        refresh_firewall_apply_desired_state confirmed 0 '' ''
+        firewall_write_config "$FIREWALL_CONFIG"
+        assert_file_contains "$FIREWALL_CONFIG" '^        tcp dport \{ 22, 80, 443, 8443 \} accept$'
+        assert_file_not_contains "$FIREWALL_CONFIG" 'extra_tcp_dnat_ports|docker[46]_tcp_ports|^ +udp dport '
+
+        # 手动放行重叠端口仍具有原来的 DNAT 语义，清空后只保留主机默认规则。
+        refresh_firewall_apply_desired_state confirmed 1 '443,9000' ''
+        firewall_write_config "$dir/extra.nft"
+        assert_eq '22,80,443,8443,9000' "$FW_ALLOWED_TCP"
+        firewall_config_port_set_matches "$dir/extra.nft" extra_tcp_dnat_ports '443,9000'
+        refresh_firewall_apply_desired_state confirmed 1 '' ''
+        firewall_write_config "$dir/clear.nft"
+        cmp -s "$FIREWALL_CONFIG" "$dir/clear.nft" || fail '清空额外端口后必须恢复默认规则'
+
+        firewall_detect_managed_ports() { FW_SSH_PORTS=443; FW_NODE_TCP='80,8443'; FW_NODE_UDP=8443; }
+        firewall_detect_allowed_ports
+        assert_eq '80,443,8443' "$FW_ALLOWED_TCP" 'SSH 和节点与默认端口重叠时只放行一次'
+        assert_eq '8443' "$FW_ALLOWED_UDP" '保留节点自己的 UDP 放行'
+    )
+}
+
+test_default_tcp_migration_and_port_transitions() {
+    (
+        local dir="$TEST_TMP/default-transition"
+        RUNTIME_DIR="$dir/run"
+        mkdir -p "$RUNTIME_DIR"
+        FIREWALL_CONFIG="$dir/firewall.nft"
+        prepare_runtime_dir() { :; }
+        firewall_active_config_ready_for_sync() { :; }
+        firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+        firewall_detect_managed_ports() { FW_SSH_PORTS=23333; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+        firewall_detect_docker_ports() { :; }
+        firewall_detect_public_listeners() { FW_PUBLIC_TCP=''; FW_PUBLIC_UDP=''; }
+        firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
+        firewall_install_managed_file() { cp "$1" "$2"; }
+        firewall_apply_config_file() { cmp -s "$1" "$dir/before.nft"; }
+        ssh_effective_ports_csv() { printf '23333\n'; }
+        ssh_listening_ports_csv() { printf '23333\n'; }
+
+        # 旧规则即使恰好放行相同端口，也不能据此推断已启用默认策略。
+        FW_ALLOWED_TCP='80,443,8443,23333'
+        FW_ALLOWED_UDP=''
+        firewall_write_config "$FIREWALL_CONFIG"
+        firewall_sync_target_ports '' '' '80,443,8443' '' 1
+        assert_eq '23333' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        firewall_sync_active_config '' '' 1
+        assert_eq '23333' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        refresh_firewall_apply_desired_state confirmed 1 '' ''
+        assert_eq '23333' "$FW_ALLOWED_TCP" '旧配置清空额外端口不得隐式启用新默认值'
+
+        refresh_firewall_apply_desired_state confirmed 0 '' ''
+        firewall_write_config "$FIREWALL_CONFIG"
+        assert_eq '80,443,8443,23333' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        cp "$FIREWALL_CONFIG" "$dir/before.nft"
+        firewall_prepare_port_transition 4444 '' 443 ''
+        firewall_abort_port_transition
+        cmp -s "$FIREWALL_CONFIG" "$dir/before.nft" || fail '端口过渡回滚必须保留默认规则'
+        firewall_sync_active_config '' '' 1
+        firewall_prepare_port_transition 4444 '' '80,443,8443' ''
+        firewall_complete_port_transition
+        assert_eq '80,443,4444,8443,23333' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        assert_eq '' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
     )
 }
 
@@ -353,7 +436,7 @@ EOF
 }
 
 set_minimal_live_match_expectations() {
-    FW_ALLOWED_TCP='22,80'
+    FW_ALLOWED_TCP='22,80,443,8443'
     FW_ALLOWED_UDP='443'
     FW_DOCKER_PUBLIC4_TCP=''
     FW_DOCKER_PUBLIC4_UDP=''
@@ -385,7 +468,7 @@ $([ "${LIVE_MATCH_DRIFT:-}" != unexpected-set ] || printf '%s\n' \
         meta l4proto 58 accept
         meta nfproto 2 udp sport 67 udp dport 68 accept
         meta nfproto 10 udp sport 547 udp dport 546 accept
-        tcp dport { 22, 80 } accept
+        tcp dport { 22, 80, 443, 8443 } accept
         udp dport 443 accept
     }
     chain docker_port_guard {
@@ -403,8 +486,9 @@ EOF
 }
 
 emit_numeric_live_input_fixture() {
-    local priority=filter
+    local priority=filter tcp='22, 80, 443, 8443'
     [ "${LIVE_MATCH_DRIFT:-}" != input-priority ] || priority=10
+    [ "${LIVE_MATCH_DRIFT:-}" != missing-default ] || tcp='22, 80, 443'
     cat <<EOF
 table inet vpsbox {
     chain input {
@@ -416,7 +500,7 @@ table inet vpsbox {
         meta l4proto 58 accept
         meta nfproto 2 udp sport 67 udp dport 68 accept
         meta nfproto 10 udp sport 547 udp dport 546 accept
-        tcp dport { 22, 80 } accept
+        tcp dport { $tcp } accept
         udp dport 443 accept
     }
 }
@@ -477,7 +561,7 @@ test_live_config_match_rejects_critical_drift() {
         firewall_runtime_enabled() { return 0; }
         nft() { mock_numeric_live_nft "$@"; }
 
-        for drift in input-priority forward-rule unexpected-set; do
+        for drift in input-priority forward-rule unexpected-set missing-default; do
             LIVE_MATCH_DRIFT="$drift"
             if firewall_live_config_matches_expected; then
                 fail "live 配置校验必须拒绝漂移：$drift"
@@ -505,7 +589,7 @@ test_view_rules_reads_live_nft_instead_of_current_listeners() {
         assert_file_contains "$output" 'Docker 转发[[:space:]]+TCP[[:space:]]+18080'
         assert_file_contains "$output" 'Docker 转发[[:space:]]+UDP[[:space:]]+18443'
         assert_file_contains "$output" '额外 DNAT[[:space:]]+TCP[[:space:]]+20000'
-        assert_file_not_contains "$output" '(^|[^0-9])(68|546|80|443)([^0-9]|$)' \
+        assert_file_not_contains "$output" '(^|[^0-9])(68|546|80|443|8443)([^0-9]|$)' \
             "未实际放行的新监听和 DHCP 客户端端口不得显示"
         assert_no_forbidden "查看实际规则时重新扫描了当前监听"
     )
@@ -2003,6 +2087,8 @@ main() {
         test_security_group_report_handles_each_mktemp_failure
         test_allowed_ports_merge_known_public_docker_and_extra_sources
         test_stopped_public_service_is_removed_unless_extra
+        test_default_tcp_only_applies_to_host_input
+        test_default_tcp_migration_and_port_transitions
         test_live_config_match_accepts_numeric_nft_snapshot
         test_live_config_match_rejects_critical_drift
         test_view_rules_reads_live_nft_instead_of_current_listeners

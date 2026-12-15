@@ -3130,6 +3130,41 @@ test_ssh_restore_entry_targets_22_without_other_ssh_changes() {
     )
 }
 
+test_ssh_retired_port_hints_respect_firewall_defaults() {
+    (
+        local output="$TEST_TMP/ssh-retired.out" original=8443 active=1
+        SSHD_MAIN_CONF="$TEST_TMP/ssh-retired.conf"
+        : > "$SSHD_MAIN_CONF"
+        sshd_binary() { :; }
+        ss() { return 1; }
+        ssh_socket_activation_enabled_or_active() { return 1; }
+        choose_ssh_target_port() { echo 23333; }
+        ssh_effective_ports_match_target() { return 1; }
+        ssh_effective_ports_csv() { echo "$original"; }
+        configured_node_ports_csv() { :; }
+        docker_reserved_ports_for_port_choice() { :; }
+        port_is_effective_ssh_port() { return 1; }
+        port_in_use_tcp() { return 1; }
+        validate_ssh_access_controls() { :; }
+        firewall_runtime_enabled() { [ "$active" -eq 1 ]; }
+        apply_ssh_port_target_transaction() { :; }
+
+        apply_ssh_port_change <<< YES > "$output" 2>&1
+        assert_file_contains "$output" '旧端口（8443）.*默认.*仍会放行'
+        assert_file_not_contains "$output" '再次更新 vpsbox 防火墙|移除.*8443'
+
+        original='80,443,49222'
+        restore_ssh_port_to_22 <<< YES > "$output" 2>&1
+        assert_file_contains "$output" '旧端口（80,443）.*默认.*仍会放行'
+        assert_file_contains "$output" '再次更新 vpsbox 防火墙.*旧端口（49222）'
+
+        active=0
+        apply_ssh_port_change <<< YES > "$output" 2>&1
+        assert_file_not_contains "$output" '默认放行|更新 vpsbox 防火墙'
+        assert_file_contains "$output" '安全组'
+    )
+}
+
 test_ssh_restore_menu_copy_is_exact() {
     assert_file_contains "$REPO_DIR/vpsbox.sh" '^ \[2\] 恢复 SSH 端口为 22$' \
         "SSH 恢复菜单文案必须精确"
@@ -3908,6 +3943,7 @@ main() {
         test_enabled_inactive_ssh_socket_is_detected
         test_multiple_ssh_socket_streams_are_parsed
         test_ssh_restore_entry_targets_22_without_other_ssh_changes
+        test_ssh_retired_port_hints_respect_firewall_defaults
         test_ssh_restore_menu_copy_is_exact
         test_legacy_ssh_state_retires_only_after_success_and_preserves_history
         test_ssh_config_publish_failure_preserves_target
