@@ -102,6 +102,8 @@ FIREWALL_ROLLBACK_SECONDS=90
 FIREWALL_ROLLBACK_DIR="$VPSBOX_STATE_DIR/firewall-rollbacks"
 FW_DEFAULT_TCP="80,443,8443"
 FW_DEFAULT_TCP_MARKER="# vpsbox default TCP: $FW_DEFAULT_TCP"
+# 只识别不带来源、地址族等附加条件的普通放行规则，兼容 nft 导出的单端口写法。
+FW_DIRECT_PORT_RULE='^[[:space:]]*(tcp|udp)[[:space:]]+dport[[:space:]]+([{][[:space:]]*[0-9]+([[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*[}]|[0-9]+)[[:space:]]+accept[[:space:]]*$'
 PACKAGE_CONNECT_TIMEOUT=15
 PACKAGE_UPDATE_TIMEOUT=120
 PACKAGE_INSTALL_TIMEOUT=600
@@ -134,6 +136,8 @@ LOCK_USING_DIR=0
 ACTIVE_NODE_BACKUP=""
 ACTIVE_NODE_TRANSACTION_MUTATED=0
 ACTIVE_FIREWALL_TRANSITION_DIR=""
+FIREWALL_TRANSITION_PREPARING=0
+FIREWALL_TRANSITION_TEMP_FILES=()
 ACTIVE_SSH_FIREWALL_TRANSITION=0
 ACTIVE_SSH_TRANSACTION_DIR=""
 ACTIVE_SSH_ORIGINAL_PORTS=""
@@ -727,6 +731,16 @@ cleanup_vpsbox_runtime_host_transactions() {
         rollback_active_singbox_update ||
             warn "sing-box 更新被中断，旧版本或原服务状态未能完整恢复；更新备份已保留。"
     fi
+    if [ "${FIREWALL_TRANSITION_PREPARING:-0}" = "1" ]; then
+        # 预检中断时，磁盘规则还未发布。不能用快照覆盖仅存在于内核的放行，
+        # 也不能让外层事务在没有快照时走端口同步的兜底路径。
+        firewall_discard_port_transition || warn "防火墙准备目录未能清理。"
+        FIREWALL_TRANSITION_PREPARING=0
+        ACTIVE_SSH_FIREWALL_TRANSITION=0
+        cancel_ssh_runtime_transaction || warn "SSH 尚未修改，但运行期快照未能清理。"
+        rollback_node_files_transaction || warn "节点操作被中断，节点事务未能完整恢复。"
+        return 0
+    fi
     if [ "$backup" = "$NODE_TRANSACTION_DIR" ] && [ -d "$backup" ]; then
         if declare -F rollback_active_node_transaction >/dev/null 2>&1; then
             rollback_active_node_transaction ||
@@ -741,13 +755,11 @@ cleanup_vpsbox_runtime_host_transactions() {
         declare -F rollback_active_ssh_transaction >/dev/null 2>&1; then
         rollback_active_ssh_transaction ||
             warn "SSH 操作被中断，配置、监听、Fail2ban 或防火墙未能完整恢复；运行期快照已保留。"
-    fi
-    if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ] &&
+    elif [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ] &&
         declare -F ssh_firewall_transition_reconcile >/dev/null 2>&1; then
         ssh_firewall_transition_reconcile ||
             warn "SSH 端口切换被中断，无法自动对账；临时放行规则已保留，请重新进入防火墙菜单更新。"
-    fi
-    if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" != "1" ] &&
+    elif [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" != "1" ] &&
         declare -F firewall_abort_port_transition >/dev/null 2>&1; then
         firewall_abort_port_transition ||
             warn "端口切换被中断，防火墙临时规则恢复失败，请重新进入防火墙菜单更新。"
@@ -4346,7 +4358,7 @@ apply_egress_policy() {
     active="$(cat "$NODE_TRANSACTION_BACKUP/service-running")"
     if { cmp -s "$NODE_CONFIG_DIR/30-egress-policy.json" "$NODE_TRANSACTION_STAGE/configs/30-egress-policy.json" && validate_egress_policy; } ||
         { [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ] && [ ! -e "$NODE_TRANSACTION_STAGE/configs/30-egress-policy.json" ]; }; then reload=0; fi
-    if ! mark_node_transaction_mutated || ! publish_staged_egress_policy ||
+    if ! mark_node_transaction_mutated egress || ! publish_staged_egress_policy ||
         ! require_valid_node_state_if_present; then
         fail_after_node_rollback "节点出站策略发布失败" "操作前"; return 1
     fi
@@ -4895,6 +4907,11 @@ begin_node_transaction() {
         *) return 2 ;;
     esac
     require_no_pending_service_transaction || return 1
+    # 节点和 SSH 共用一个端口快照。即使只改出站，也不能接管上次切换的恢复材料。
+    if ssh_transaction_pending || [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
+        err "存在未完成的 SSH 或防火墙端口切换，请先进入主机防火墙菜单恢复。"
+        return 1
+    fi
     prepare_node_transaction_store || return 1
     if [ -e "$NODE_TRANSACTION_DIR/committed" ] || [ -L "$NODE_TRANSACTION_DIR/committed" ]; then
         node_transaction_commit_state || return 1
@@ -4961,14 +4978,37 @@ begin_node_transaction() {
 }
 
 mark_node_transaction_mutated() {
+    local scope="${1:-}" tcp="${2:-}" udp="${3:-}" old_tcp old_udp
     [ "${ACTIVE_NODE_BACKUP:-}" = "$NODE_TRANSACTION_DIR" ] || return 1
     [ -f "$NODE_TRANSACTION_DIR/pending" ] && [ ! -L "$NODE_TRANSACTION_DIR/pending" ] ||
         return 1
-    : > "$NODE_TRANSACTION_DIR/mutated" || return 1
+    # 仍用原有标记表示首次修改。中断后只撤销本次新增的端口，避免误删原先已有的放行。
+    case "$scope" in
+        ports)
+            # 未提交的额外端口可能已经写入磁盘，不能将它们算作节点切换前已有的放行。
+            firewall_recover_before_sync || return 1
+            if [ -f "$FIREWALL_CONFIG" ]; then
+                old_tcp="$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)" || return 1
+                old_udp="$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)" || return 1
+                tcp="$(subtract_port_csv "$tcp" "$old_tcp")" || return 1
+                udp="$(subtract_port_csv "$udp" "$old_udp")" || return 1
+            else
+                tcp=""; udp=""
+            fi
+            scope="ports:$tcp:$udp" ;;
+        egress|"") ;;
+        *) return 2 ;;
+    esac
+    # 磁盘标记必须先于放行写入。当前进程仍能区分仅准备端口和已改动节点，
+    # 首次安装已写入服务文件时保留原来的 1，不能降级为仅准备端口。
+    if [ "$FIREWALL_TRANSITION_PREPARING" = 1 ] && [ "$ACTIVE_NODE_TRANSACTION_MUTATED" = 0 ]; then
+        ACTIVE_NODE_TRANSACTION_MUTATED=ports
+    fi
+    printf '%s' "$scope" > "$NODE_TRANSACTION_DIR/mutated" || return 1
     chown root:root "$NODE_TRANSACTION_DIR/mutated" &&
         chmod 600 "$NODE_TRANSACTION_DIR/mutated" || return 1
     sync_node_transaction_store || return 1
-    ACTIVE_NODE_TRANSACTION_MUTATED=1
+    [ "$ACTIVE_NODE_TRANSACTION_MUTATED" = ports ] || ACTIVE_NODE_TRANSACTION_MUTATED=1
 }
 
 cancel_unmodified_node_transaction() {
@@ -5005,6 +5045,11 @@ finish_committed_node_transaction() {
     local transaction_dir="${1:-$NODE_TRANSACTION_DIR}"
 
     node_transaction_commit_state "$transaction_dir" || return 1
+    # 端口同步通过不等于节点事务已提交；正式提交后才解除防火墙回滚。
+    if [ "${ACTIVE_NODE_BACKUP:-}" = "$transaction_dir" ] &&
+        [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] && ! ssh_transaction_pending; then
+        firewall_discard_port_transition || warn "节点已提交，但防火墙临时快照未能清理。"
+    fi
     ACTIVE_NODE_BACKUP=""
     ACTIVE_NODE_TRANSACTION_MUTATED=0
     # 先同步已发布的标记，再移除 pending 和备份。提交点后的失败不能触发回滚。
@@ -5262,7 +5307,7 @@ rollback_node_files_transaction() {
         cancel_unmodified_node_transaction
         return $?
     fi
-    if ! restore_node_files "$transaction_dir/backup"; then
+    if [ "$ACTIVE_NODE_TRANSACTION_MUTATED" != ports ] && ! restore_node_files "$transaction_dir/backup"; then
         return 1
     fi
     ACTIVE_NODE_BACKUP=""
@@ -5287,9 +5332,23 @@ fail_after_node_rollback() {
     return 1
 }
 
+restore_node_firewall_ports() {
+    local scope
+    scope="$(cat "$NODE_TRANSACTION_DIR/mutated")" || return 1
+    case "$scope" in
+        egress) return 0 ;;
+        "")
+            # 兼容旧版空标记：无法证明哪些端口由事务新增，只补齐已恢复的受管端口。
+            firewall_refresh_if_enabled ;;
+        ports:*)
+            [[ "$scope" =~ ^ports:([0-9]*):([0-9]*)$ ]] || return 1
+            firewall_refresh_if_enabled "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" ;;
+        *) return 1 ;;
+    esac
+}
+
 rollback_active_node_transaction() {
     local transaction_dir="${ACTIVE_NODE_BACKUP:-}"
-    local had_firewall_transition=0
 
     [ -n "$transaction_dir" ] || return 0
     node_transaction_dir_valid "$transaction_dir" || return 1
@@ -5304,21 +5363,21 @@ rollback_active_node_transaction() {
         cancel_unmodified_node_transaction
         return $?
     fi
-    [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] && had_firewall_transition=1
-    if ! restore_node_files "$transaction_dir/backup"; then
+    # 临时规则生效时也可能收到中断。节点尚未发布时只恢复防火墙。
+    if [ "$ACTIVE_NODE_TRANSACTION_MUTATED" != ports ] && ! restore_node_files "$transaction_dir/backup"; then
         ACTIVE_NODE_BACKUP=""
         ACTIVE_NODE_TRANSACTION_MUTATED=0
         return 1
     fi
-    if [ "$had_firewall_transition" -eq 1 ] &&
+    if ssh_transaction_pending; then
+        warn "SSH 事务仍待恢复，节点回滚未改动其端口规则和快照。"
+    elif [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] &&
         declare -F firewall_abort_port_transition >/dev/null 2>&1; then
         firewall_abort_port_transition || {
             warn "节点已恢复，但主机防火墙临时规则未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
         }
-    elif declare -F firewall_refresh_if_enabled >/dev/null 2>&1; then
-        firewall_refresh_if_enabled || {
-            warn "节点已恢复，但主机防火墙端口未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
-        }
+    elif ! restore_node_firewall_ports; then
+        warn "节点已恢复，但主机防火墙端口未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
     fi
     ACTIVE_NODE_BACKUP=""
     ACTIVE_NODE_TRANSACTION_MUTATED=0
@@ -5380,8 +5439,7 @@ recover_pending_node_transaction() {
         err "未提交节点事务恢复失败，备份已保留；修复前禁止继续覆盖节点文件。"
         return 1
     fi
-    if declare -F firewall_refresh_if_enabled >/dev/null 2>&1 &&
-        ! firewall_refresh_if_enabled; then
+    if ! restore_node_firewall_ports; then
         warn "节点配置与服务状态已恢复，但主机防火墙端口未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
     fi
     ACTIVE_NODE_BACKUP=""
@@ -6522,16 +6580,19 @@ publish_and_accept_node_creation() {
     local protocol="$1" label="$2" port="$3" add_udp="$4"
     local existing_port="$5" drop_udp="$6"
 
-    if ! mark_node_transaction_mutated ||
+    # 写入节点标记时可能等待磁盘同步，此时中断也只需回滚节点文件。
+    if ! FIREWALL_TRANSITION_PREPARING=1 mark_node_transaction_mutated ports "$port" "$add_udp" ||
         ! firewall_prepare_port_transition "$port" "$add_udp" "$existing_port" "$drop_udp"; then
-        fail_after_node_rollback \
-            "主机防火墙无法临时放行新节点端口，未创建 $label 节点" "创建前" || true
+        # 准备失败时没有已发布的端口切换，不能再从节点回滚路径尝试刷新防火墙。
+        rollback_node_files_transaction || warn "节点事务未能完整恢复，请检查事务目录。"
+        err "主机防火墙无法临时放行新节点端口，未创建 $label 节点。"
         return 1
     fi
     if [ "$protocol" = ss ]; then
         info "加密方式：$SS_METHOD"
     fi
     info "正在写入 $label 配置..."
+    ACTIVE_NODE_TRANSACTION_MUTATED=1
     if ! publish_staged_node "$protocol" ||
         ! check_node_config_set ||
         ! setup_service; then
@@ -6778,16 +6839,20 @@ prepare_node_deletion_transaction() {
         err "备份当前节点失败，已取消删除。"
         return 1
     fi
-    if ! mark_node_transaction_mutated; then
-        fail_after_node_rollback "节点删除事务无法记录首次修改，已取消删除" "删除前" || true
+    if ! FIREWALL_TRANSITION_PREPARING=1 mark_node_transaction_mutated; then
+        rollback_node_files_transaction || warn "节点事务未能完整恢复，请检查事务目录。"
+        err "节点删除事务无法记录首次修改，已取消删除。"
         return 1
     fi
     if [ "$cleanup_mode" -eq 0 ] &&
         ! firewall_prepare_port_transition \
             "" "" "$node_port" "$firewall_drop_udp"; then
-        fail_after_node_rollback "主机防火墙无法开始节点删除事务，已取消删除" "删除前" || true
+        rollback_node_files_transaction || warn "节点事务未能完整恢复，请检查事务目录。"
+        err "主机防火墙无法开始节点删除事务，已取消删除。"
         return 1
     fi
+    # 下一步将停止运行中的服务，之后的失败需要完整恢复。
+    ACTIVE_NODE_TRANSACTION_MUTATED=1
 }
 
 stop_node_runtime_for_deletion() {
@@ -10775,6 +10840,10 @@ ssh_listening_ports_csv() {
     printf '%s\n' "$ports"
 }
 
+ssh_transaction_pending() {
+    [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ] || [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]
+}
+
 ssh_firewall_transition_begin() {
     local tcp_ports="$1"
 
@@ -10796,28 +10865,34 @@ ssh_firewall_transition_abort() {
 
 ssh_firewall_transition_finish() {
     firewall_complete_port_transition || return 1
-    ACTIVE_SSH_FIREWALL_TRANSITION=0
 }
 
 ssh_firewall_sync_current_safe_ports() {
     local configured_ports listening_ports safe_ports
 
-    configured_ports="$(ssh_effective_ports_csv 2>/dev/null || true)"
-    listening_ports="$(ssh_listening_ports_csv 2>/dev/null || true)"
+    # 任一来源不可读时不能证明目标端口已停用，保留临时放行供下次恢复。
+    configured_ports="$(ssh_effective_ports_csv 2>/dev/null)" || return 1
+    listening_ports="$(ssh_listening_ports_csv 2>/dev/null)" || return 1
+    [ -n "$configured_ports" ] && [ -n "$listening_ports" ] || return 1
     safe_ports="$(merge_port_csv "$configured_ports" "$listening_ports")" || return 1
     [ -n "$safe_ports" ] || return 1
-    firewall_sync_active_config "$safe_ports" "" 1
+    if [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
+        # 从切换前的规则补齐当前 SSH，不能把临时目标端口或新出现的公网监听固化。
+        firewall_restore_port_transition "$safe_ports"
+    else
+        firewall_sync_target_ports "$safe_ports" "" "" "" 1
+    fi
 }
 
 ssh_firewall_transition_reconcile() {
-    local transition_dir
-
+    # 有完整事务时必须先恢复 SSH 和 Fail2ban，不能只按当下监听结束端口切换。
+    if [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ]; then
+        rollback_active_ssh_transaction
+        return $?
+    fi
     [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ] || return 0
     ssh_firewall_sync_current_safe_ports || return 1
-    transition_dir="${ACTIVE_FIREWALL_TRANSITION_DIR:-}"
-    if [ -n "$transition_dir" ]; then
-        firewall_discard_port_transition || return 1
-    fi
+    firewall_discard_port_transition || return 1
     ACTIVE_SSH_FIREWALL_TRANSITION=0
 }
 
@@ -10826,8 +10901,8 @@ firewall_settle_pending_port_transition() {
         warn "检测到未完成的节点端口事务，正在先恢复节点与防火墙状态。"
         rollback_active_node_transaction || return 1
     fi
-    if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
-        warn "检测到未完成的 SSH 端口事务，正在保留配置端口与实际监听端口的安全并集。"
+    if ssh_transaction_pending; then
+        warn "检测到未完成的 SSH 端口事务，正在重试恢复并核对端口。"
         ssh_firewall_transition_reconcile || {
             err "SSH 端口事务无法安全对账，已拒绝继续修改主机防火墙。"
             return 1
@@ -10840,7 +10915,7 @@ firewall_settle_pending_port_transition() {
         }
     fi
     [ -z "${ACTIVE_NODE_BACKUP:-}" ] &&
-        [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "0" ] &&
+        ! ssh_transaction_pending &&
         [ -z "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]
 }
 
@@ -10956,13 +11031,25 @@ retire_legacy_ssh_change_tracking() {
     clear_ssh_change_tracking
 }
 
-validate_ssh_access_controls() {
-    local failed=0
+read_ufw_status() {
+    local output
+    command -v ufw >/dev/null 2>&1 || return 0
+    # UFW 会翻译状态和规则文本。固定本次查询的语言，查询失败不能当作已关闭。
+    output="$(LC_ALL=C LANGUAGE=C ufw status 2>/dev/null)" || return 1
+    case "${output%%$'\n'*}" in
+        'Status: active'|'Status: inactive') printf '%s\n' "$output" ;;
+        *) return 1 ;;
+    esac
+}
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-        if ! ufw status 2>/dev/null | grep -Eq "^${SSH_TARGET_PORT}/tcp[[:space:]]+ALLOW"; then
-            warn "UFW 正在运行，但未能自动确认已放行 TCP $SSH_TARGET_PORT；将由修改前的人工确认兜底。"
-        fi
+validate_ssh_access_controls() {
+    local failed=0 ufw_status
+
+    if ! ufw_status="$(read_ufw_status)"; then
+        warn "无法确认 UFW 状态，请在修改前人工确认已放行 TCP $SSH_TARGET_PORT。"
+    elif [[ "$ufw_status" == 'Status: active'* ]] &&
+        ! grep -Eq "^${SSH_TARGET_PORT}/tcp[[:space:]]+ALLOW" <<< "$ufw_status"; then
+        warn "UFW 正在运行，但未能自动确认已放行 TCP $SSH_TARGET_PORT；将由修改前的人工确认兜底。"
     fi
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         if ! firewall-cmd --quiet --query-port="${SSH_TARGET_PORT}/tcp" >/dev/null 2>&1; then
@@ -11733,7 +11820,10 @@ begin_ssh_runtime_transaction() {
     local original_ports="$1" has_port_change="${2:-0}" snapshot_dir=""
     local fail2ban_installed_before=0 fail2ban_running_before=0
 
-    [ -z "${ACTIVE_SSH_TRANSACTION_DIR:-}" ] || return 1
+    if ssh_transaction_pending || [ -n "${ACTIVE_NODE_BACKUP:-}${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
+        err "上一次 SSH、节点或端口事务尚未结束，请先进入主机防火墙菜单恢复。"
+        return 1
+    fi
     case "$has_port_change" in 0|1) ;; *) return 1 ;; esac
     original_ports="$(normalize_port_csv "$original_ports")" || return 1
     [ -n "$original_ports" ] || return 1
@@ -11781,6 +11871,10 @@ commit_ssh_runtime_transaction() {
     ACTIVE_SSH_FAIL2BAN_WAS_RUNNING=0
     ACTIVE_SSH_FAIL2BAN_MUTATED=0
     if remove_ssh_restore_snapshot "$snapshot_dir"; then
+        if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
+            firewall_discard_port_transition || warn "SSH 事务已结束，但防火墙临时快照未能清理。"
+            ACTIVE_SSH_FIREWALL_TRANSITION=0
+        fi
         return 0
     fi
     ACTIVE_SSH_ORIGINAL_PORTS="$original_ports"
@@ -11816,39 +11910,14 @@ rollback_active_ssh_transaction() {
     elif [ "$fail2ban_mutated" != "0" ]; then
         failed=1
     fi
-    if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
-        if ! ssh_firewall_transition_abort; then
-            failed=1
-        fi
-    elif [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
-        if ! firewall_abort_port_transition; then
-            failed=1
-        fi
-    elif [ "$has_port_change" = "1" ] && firewall_runtime_enabled; then
-        if ! ssh_firewall_sync_current_safe_ports; then
-            failed=1
-        fi
+    # 服务恢复失败时仍可能只有目标端口可用，不能缩减放行或丢弃切换前的规则。
+    [ "$failed" -eq 0 ] || return 1
+    if [ "$has_port_change" = "1" ] &&
+        { [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] || firewall_runtime_enabled; }; then
+        ssh_firewall_sync_current_safe_ports || return 1
     fi
-    if [ "$failed" -ne 0 ]; then
-        return 1
-    fi
-
-    ACTIVE_SSH_TRANSACTION_DIR=""
-    ACTIVE_SSH_ORIGINAL_PORTS=""
-    ACTIVE_SSH_TRANSACTION_HAS_PORT_CHANGE=0
-    ACTIVE_SSH_FAIL2BAN_INSTALLED=0
-    ACTIVE_SSH_FAIL2BAN_WAS_RUNNING=0
-    ACTIVE_SSH_FAIL2BAN_MUTATED=0
-    if remove_ssh_restore_snapshot "$snapshot_dir"; then
-        return 0
-    fi
-    ACTIVE_SSH_ORIGINAL_PORTS="$original_ports"
-    ACTIVE_SSH_TRANSACTION_HAS_PORT_CHANGE="$has_port_change"
-    ACTIVE_SSH_FAIL2BAN_INSTALLED="$fail2ban_installed_before"
-    ACTIVE_SSH_FAIL2BAN_WAS_RUNNING="$fail2ban_running_before"
-    ACTIVE_SSH_FAIL2BAN_MUTATED="$fail2ban_mutated"
-    ACTIVE_SSH_TRANSACTION_DIR="$snapshot_dir"
-    return 1
+    # 已恢复的状态也要等 SSH 快照清理成功后才能结束端口事务。
+    commit_ssh_runtime_transaction
 }
 
 fail_ssh_runtime_transaction() {
@@ -12997,33 +13066,23 @@ port_csv_is_subset() {
 }
 
 firewall_write_ssh_safe_snapshot() {
-    local source="$1" dest="$2" ssh_ports="$3" existing_tcp formatted tmp
+    local source="$1" dest="$2" ssh_ports="$3" tcp_rules existing_tcp existing_udp merged tmp
 
     [ -f "$source" ] && [ ! -L "$source" ] || return 1
     ssh_ports="$(normalize_port_csv "$ssh_ports")" || return 1
     [ -n "$ssh_ports" ] || return 1
-    existing_tcp="$(awk '
-        /^[[:space:]]*chain[[:space:]]+input[[:space:]]*\{/ { in_input=1; next }
-        in_input && /^[[:space:]]*\}/ { exit }
-        in_input && $0 !~ /meta nfproto/ { print }
-    ' "$source" | firewall_ports_from_nft_chain tcp)" || return 1
-    if port_csv_is_subset "$ssh_ports" "$existing_tcp"; then
+    tcp_rules="$(firewall_config_direct_rules "$source" tcp)" || return 1
+    existing_tcp="$(firewall_ports_from_nft_chain tcp <<< "$tcp_rules")" || return 1
+    # 旧版快照会在 input 末尾追加 TCP 放行，即使已包含 SSH 也要合并重复规则。
+    if [[ "$tcp_rules" != *$'\n'* ]] && port_csv_is_subset "$ssh_ports" "$existing_tcp"; then
         [ "$source" = "$dest" ] || cp -a "$source" "$dest"
         return $?
     fi
 
-    formatted="$(printf '%s' "$ssh_ports" | sed 's/,/, /g')"
+    merged="$(merge_port_csv "$existing_tcp" "$ssh_ports")" || return 1
+    existing_udp="$(firewall_config_direct_ports "$source" udp)" || return 1
     tmp="$(mktemp "$(dirname "$dest")/.firewall-ssh-safe.XXXXXX")" || return 1
-    if ! awk -v ports="$formatted" '
-        /^[[:space:]]*chain[[:space:]]+input[[:space:]]*\{/ { in_input=1 }
-        in_input && /^[[:space:]]*\}/ {
-            print "        tcp dport { " ports " } accept"
-            inserted=1
-            in_input=0
-        }
-        { print }
-        END { if (!inserted) exit 1 }
-    ' "$source" > "$tmp"; then
+    if ! firewall_replace_input_direct_ports "$source" "$tmp" "$merged" "$existing_udp"; then
         rm -f "$tmp"
         return 1
     fi
@@ -13090,7 +13149,7 @@ firewall_write_state_file() {
 }
 
 firewall_install_managed_file() {
-    local source="$1" target="$2" mode="$3" target_dir tmp
+    local source="$1" target="$2" mode="$3" start_transition="${4:-0}" target_dir tmp
 
     [ ! -L "$target" ] || {
         err "目标文件是符号链接，已拒绝覆盖：$target"
@@ -13099,10 +13158,20 @@ firewall_install_managed_file() {
     target_dir="$(dirname "$target")"
     mkdir -p "$target_dir" || return 1
     tmp="$(mktemp "$target_dir/.vpsbox-firewall.XXXXXX")" || return 1
+    if [ -n "$ACTIVE_FIREWALL_TRANSITION_DIR" ] && [ "$target" = "$FIREWALL_CONFIG" ]; then
+        FIREWALL_TRANSITION_TEMP_FILES+=("$tmp")
+    fi
     if ! cp "$source" "$tmp" ||
         ! chown root:root "$tmp" ||
-        ! chmod "$mode" "$tmp" ||
-        ! mv -f "$tmp" "$target"; then
+        ! chmod "$mode" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    # 复制和权限检查只涉及临时文件，原子替换正式配置前才启用中断回滚。
+    if [ "$start_transition" = 1 ]; then
+        FIREWALL_TRANSITION_PREPARING=0
+    fi
+    if ! mv -f "$tmp" "$target"; then
         rm -f "$tmp"
         return 1
     fi
@@ -13294,8 +13363,11 @@ firewall_firewalld_enabled_or_active() {
 }
 
 firewall_check_conflicts() {
-    if command -v ufw >/dev/null 2>&1 &&
-        ufw status 2>/dev/null | grep -Eqi '^Status:[[:space:]]*active'; then
+    local ufw_status
+    if ! ufw_status="$(read_ufw_status)"; then
+        err "无法确认 UFW 状态，已拒绝启用或更新主机防火墙。"
+        return 1
+    elif [[ "$ufw_status" == 'Status: active'* ]]; then
         err "检测到 UFW 正在运行。为避免规则链冲突，请先停用 UFW 后再启用主机防火墙。"
         return 1
     fi
@@ -14273,13 +14345,22 @@ docker_reserved_ports_for_port_choice() {
 }
 
 firewall_detect_public_listeners() {
-    local records scope protocol port _addr _proc_name
+    local records scope protocol port _addr proc_name
 
     FW_PUBLIC_TCP=""
     FW_PUBLIC_UDP=""
     records="$(collect_listening_sockets)" || return 1
-    while IFS='|' read -r scope protocol port _addr _proc_name; do
+    while IFS='|' read -r scope protocol port _addr proc_name; do
         [ "$scope" = "public" ] || continue
+        # 代理已有分地址族的 input 规则。逐条跳过，保留同端口的独立服务。
+        if [ "$proc_name" = docker-proxy ]; then
+            case "$protocol" in
+                tcp) if csv_contains_port "$FW_DOCKER_PROXY4_TCP" "$port" ||
+                    csv_contains_port "$FW_DOCKER_PROXY6_TCP" "$port"; then continue; fi ;;
+                udp) if csv_contains_port "$FW_DOCKER_PROXY4_UDP" "$port" ||
+                    csv_contains_port "$FW_DOCKER_PROXY6_UDP" "$port"; then continue; fi ;;
+            esac
+        fi
         case "$protocol" in
             tcp) FW_PUBLIC_TCP="$(csv_add_port "$FW_PUBLIC_TCP" "$port")" || return 1 ;;
             udp) FW_PUBLIC_UDP="$(csv_add_port "$FW_PUBLIC_UDP" "$port")" || return 1 ;;
@@ -15738,28 +15819,30 @@ firewall_replace_active_config() {
     local generated="$1" backup
 
     [ -f "$generated" ] && [ ! -L "$generated" ] || return 1
+    nft -c -f "$generated" || return 1
     backup="$(mktemp "$FIREWALL_ROLLBACK_DIR/firewall-config-backup.XXXXXX")" || return 1
-    cp "$FIREWALL_CONFIG" "$backup" || { rm -f "$backup"; return 1; }
-    if ! nft -c -f "$generated"; then
-        rm -f "$backup"
-        return 1
+    if [ -n "$ACTIVE_FIREWALL_TRANSITION_DIR" ]; then
+        FIREWALL_TRANSITION_TEMP_FILES=("$backup")
     fi
-    if ! firewall_install_managed_file "$generated" "$FIREWALL_CONFIG" 600; then
+    cp "$FIREWALL_CONFIG" "$backup" || { rm -f "$backup"; return 1; }
+    if ! firewall_install_managed_file "$generated" "$FIREWALL_CONFIG" 600 "$FIREWALL_TRANSITION_PREPARING"; then
         rm -f "$backup"
         return 1
     fi
     if ! nft -f "$FIREWALL_CONFIG"; then
         if ! firewall_install_managed_file "$backup" "$FIREWALL_CONFIG" 600; then
+            # 旧配置未能写回，不能在释放端口快照时删掉这份持久救援备份。
+            FIREWALL_TRANSITION_TEMP_FILES=()
             err "防火墙同步失败，且磁盘配置未能恢复；旧配置持久备份已保留：$backup"
             return 1
         fi
         rm -f "$backup"
         return 1
     fi
-    rm -f "$backup"
+    rm -f "$backup" || warn "防火墙同步已完成，但旧配置备份未能清理：$backup"
 }
 
-firewall_active_config_ready_for_sync() {
+firewall_recover_before_sync() {
     # 没有回滚目录或活动事务句柄时不存在可扫描的事务；
     # 节点和 SSH 的空同步无需预先创建持久回滚目录。
     if [ -n "${ACTIVE_FIREWALL_ROLLBACK_DIR:-}${ACTIVE_FIREWALL_ADDITIVE_DIR:-}" ] ||
@@ -15767,6 +15850,10 @@ firewall_active_config_ready_for_sync() {
         [ -L "$FIREWALL_ROLLBACK_DIR" ]; then
         firewall_recover_pending_rollbacks || return 1
     fi
+}
+
+firewall_active_config_ready_for_sync() {
+    firewall_recover_before_sync || return 1
     if [ ! -f "$FIREWALL_CONFIG" ]; then
         if firewall_runtime_enabled ||
             [ -e "$FIREWALL_SYSTEMD_UNIT" ] ||
@@ -15810,72 +15897,68 @@ firewall_sync_active_config() {
 }
 
 firewall_prepare_port_transition() {
-    local tcp_ports="${1:-}" udp_ports="${2:-}"
-    local drop_tcp="${3:-}" drop_udp="${4:-}" transition_dir
-    local ssh_configured_ports ssh_listening_ports ssh_safe_ports
-
-    if [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
+    if [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] || [ "$FIREWALL_TRANSITION_PREPARING" = 1 ]; then
         err "已有未完成的防火墙端口切换，已拒绝开始新的切换。"
         return 1
     fi
-    if [ ! -f "$FIREWALL_CONFIG" ]; then
-        firewall_sync_active_config "$tcp_ports" "$udp_ports" 1
-        return $?
+    local status=0
+    FIREWALL_TRANSITION_PREPARING=1
+    firewall_stage_port_transition "$@" || status=$?
+    if [ "$status" -ne 0 ]; then
+        firewall_discard_port_transition || warn "端口切换未应用，但临时快照未能清理。"
     fi
+    FIREWALL_TRANSITION_PREPARING=0
+    return "$status"
+}
 
-    prepare_runtime_dir
-    transition_dir="$(mktemp -d "$RUNTIME_DIR/firewall-transition.XXXXXX")" || return 1
-    ssh_configured_ports="$(ssh_effective_ports_csv 2>/dev/null)" || {
-        rm -rf "$transition_dir"
-        return 1
-    }
-    ssh_listening_ports="$(ssh_listening_ports_csv 2>/dev/null)" || {
-        rm -rf "$transition_dir"
-        return 1
-    }
-    ssh_safe_ports="$(merge_port_csv "$ssh_configured_ports" "$ssh_listening_ports")" || {
-        rm -rf "$transition_dir"
-        return 1
-    }
-    # 事务前文件可能落后于 sshd；快照只增补安全 SSH 端口，不提前收窄其他服务。
-    if ! firewall_write_ssh_safe_snapshot \
-        "$FIREWALL_CONFIG" "$transition_dir/firewall.nft" "$ssh_safe_ports"; then
-        rm -rf "$transition_dir"
+firewall_stage_port_transition() {
+    local tcp_ports="${1:-}" udp_ports="${2:-}"
+    local drop_tcp="${3:-}" drop_udp="${4:-}" transition_dir
+
+    # 先恢复上次未完成的事务，再判断防火墙是否启用。禁止从待撤销的配置创建快照。
+    firewall_active_config_ready_for_sync || return 1
+    [ -f "$FIREWALL_CONFIG" ] || return 0
+
+    drop_tcp="$(normalize_port_csv "$drop_tcp")" || return 1
+    drop_udp="$(normalize_port_csv "$drop_udp")" || return 1
+    prepare_runtime_dir || return 1
+    ACTIVE_FIREWALL_TRANSITION_DIR="$(mktemp -d "$RUNTIME_DIR/firewall-transition.XXXXXX")" || return 1
+    transition_dir="$ACTIVE_FIREWALL_TRANSITION_DIR"
+    # 新规则和快照使用同一次采集的 SSH 配置与监听并集。准备期间只写临时目录。
+    firewall_build_target_config "$transition_dir/target.nft" "$tcp_ports" "$udp_ports" || return 1
+    firewall_write_ssh_safe_snapshot "$FIREWALL_CONFIG" "$transition_dir/firewall.nft" "$FW_SSH_PORTS" || return 1
+    printf '%s\n' "$drop_tcp" > "$transition_dir/drop-tcp.csv" || return 1
+    printf '%s\n' "$drop_udp" > "$transition_dir/drop-udp.csv" || return 1
+    chmod 600 "$transition_dir/drop-tcp.csv" "$transition_dir/drop-udp.csv" || return 1
+    firewall_replace_active_config "$transition_dir/target.nft"
+}
+
+firewall_restore_port_transition() {
+    local transition_dir="${ACTIVE_FIREWALL_TRANSITION_DIR:-}" safe_ports="${1:-}" config
+
+    [ -n "$transition_dir" ] || return 0
+    if [[ "$transition_dir" != "$RUNTIME_DIR"/firewall-transition.* ]] ||
+        [ ! -d "$transition_dir" ] || [ -L "$transition_dir" ] ||
+        [ ! -f "$transition_dir/firewall.nft" ] || [ -L "$transition_dir/firewall.nft" ]; then
+        err "防火墙端口切换备份无效，已拒绝自动恢复：$transition_dir"
         return 1
     fi
-    drop_tcp="$(normalize_port_csv "$drop_tcp")" || { rm -rf "$transition_dir"; return 1; }
-    drop_udp="$(normalize_port_csv "$drop_udp")" || { rm -rf "$transition_dir"; return 1; }
-    printf '%s\n' "$drop_tcp" > "$transition_dir/drop-tcp.csv" ||
-        { rm -rf "$transition_dir"; return 1; }
-    printf '%s\n' "$drop_udp" > "$transition_dir/drop-udp.csv" ||
-        { rm -rf "$transition_dir"; return 1; }
-    chmod 600 "$transition_dir/drop-tcp.csv" "$transition_dir/drop-udp.csv" ||
-        { rm -rf "$transition_dir"; return 1; }
-    ACTIVE_FIREWALL_TRANSITION_DIR="$transition_dir"
-    # 节点与 SSH 内部操作只增补自己的目标端口，不重新扫描或收窄其他公网监听。
-    if ! firewall_sync_target_ports "$tcp_ports" "$udp_ports" "" "" 1; then
-        firewall_abort_port_transition || true
+    config="$transition_dir/firewall.nft"
+    if [ -n "$safe_ports" ]; then
+        # 重试时从原始快照重新生成，避免将失败期间的临时监听带入下一轮。
+        config="$transition_dir/ssh-safe.nft"
+        firewall_write_ssh_safe_snapshot "$transition_dir/firewall.nft" "$config" "$safe_ports" || return 1
+    fi
+    if ! firewall_install_managed_file "$config" "$FIREWALL_CONFIG" 600 ||
+        ! firewall_apply_config_file "$FIREWALL_CONFIG"; then
+        err "防火墙端口切换恢复失败，备份已保留：$transition_dir"
         return 1
     fi
 }
 
 firewall_abort_port_transition() {
-    local transition_dir="${ACTIVE_FIREWALL_TRANSITION_DIR:-}"
-
-    [ -n "$transition_dir" ] || return 0
-    if [[ "$transition_dir" != "$RUNTIME_DIR"/firewall-transition.* ]] ||
-        [ ! -d "$transition_dir" ] || [ -L "$transition_dir" ] ||
-        [ ! -f "$transition_dir/firewall.nft" ]; then
-        err "防火墙端口切换备份无效，已拒绝自动恢复：$transition_dir"
-        return 1
-    fi
-    if ! firewall_install_managed_file "$transition_dir/firewall.nft" "$FIREWALL_CONFIG" 600 ||
-        ! firewall_apply_config_file "$FIREWALL_CONFIG"; then
-        err "防火墙端口切换恢复失败，备份已保留：$transition_dir"
-        return 1
-    fi
-    ACTIVE_FIREWALL_TRANSITION_DIR=""
-    rm -rf "$transition_dir"
+    firewall_restore_port_transition || return 1
+    firewall_discard_port_transition
 }
 
 firewall_discard_port_transition() {
@@ -15886,6 +15969,12 @@ firewall_discard_port_transition() {
         [ ! -d "$transition_dir" ] || [ -L "$transition_dir" ]; then
         err "防火墙端口切换目录无效，已拒绝清理：$transition_dir"
         return 1
+    fi
+    # 首次放行和最终同步都可能在 nft 应用期间中断。准备取消、提交或成功恢复
+    # 才会走到这里，恢复失败时保留快照和仍在使用的备份。
+    if [ "${#FIREWALL_TRANSITION_TEMP_FILES[@]}" -gt 0 ]; then
+        rm -f -- "${FIREWALL_TRANSITION_TEMP_FILES[@]}" || warn "防火墙临时文件未能清理。"
+        FIREWALL_TRANSITION_TEMP_FILES=()
     fi
     ACTIVE_FIREWALL_TRANSITION_DIR=""
     rm -rf "$transition_dir"
@@ -15910,11 +15999,15 @@ firewall_complete_port_transition() {
     drop_tcp="$(normalize_port_csv "$drop_tcp")" || return 1
     drop_udp="$(normalize_port_csv "$drop_udp")" || return 1
     firewall_sync_target_ports "" "" "$drop_tcp" "$drop_udp" 0 || return 1
+    # 外层提交仍可能失败，届时必须能够恢复原端口集合。
+    if [ -n "${ACTIVE_NODE_BACKUP:-}" ] || [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
+        return 0
+    fi
     firewall_discard_port_transition
 }
 
 firewall_refresh_if_enabled() {
-    firewall_sync_active_config "" "" 0
+    firewall_sync_target_ports "" "" "${1:-}" "${2:-}" 0
 }
 
 firewall_ports_from_nft_chain() {
@@ -16210,16 +16303,20 @@ firewall_live_config_matches_expected() {
     ! nft list set inet vpsbox docker_udp_ports >/dev/null 2>&1 || return 1
 }
 
-firewall_config_direct_ports() {
+firewall_config_direct_rules() {
     local source="$1" protocol="$2"
 
     [ -f "$source" ] && [ ! -L "$source" ] || return 1
     case "$protocol" in tcp|udp) ;; *) return 2 ;; esac
-    awk '
+    awk -v protocol="$protocol" -v direct="$FW_DIRECT_PORT_RULE" '
         /^[[:space:]]*chain[[:space:]]+input[[:space:]]*\{/ { in_input=1; next }
         in_input && /^[[:space:]]*\}/ { exit }
-        in_input && $0 !~ /meta nfproto/ { print }
-    ' "$source" | firewall_ports_from_nft_chain "$protocol"
+        in_input && $1 == protocol && $0 ~ direct { $1=$1; print }
+    ' "$source"
+}
+
+firewall_config_direct_ports() {
+    firewall_config_direct_rules "$1" "$2" | firewall_ports_from_nft_chain "$2"
 }
 
 firewall_config_port_set_matches() {
@@ -16248,8 +16345,16 @@ firewall_config_additive_shape_valid() {
         [ "$(grep -Ec "^[[:space:]]*chain[[:space:]]+${count}[[:space:]]*\\{" "$source" || true)" -eq 1 ] || return 1
     done
     ! grep -Eq '^[[:space:]]*chain[[:space:]]+output[[:space:]]*\{' "$source" || return 1
-    [ "$(grep -Ec '^[[:space:]]*tcp[[:space:]]+dport[[:space:]]+\{[^}]+\}[[:space:]]+accept[[:space:]]*$' "$source" || true)" -eq 1 ] || return 1
-    [ "$(grep -Ec '^[[:space:]]*udp[[:space:]]+dport[[:space:]]+\{[^}]+\}[[:space:]]+accept[[:space:]]*$' "$source" || true)" -le 1 ] || return 1
+    # 仅为旧版 SSH 快照兼容多条普通 TCP 集合，UDP 仍只允许一条。
+    awk -v direct="$FW_DIRECT_PORT_RULE" '
+        /^[[:space:]]*chain[[:space:]]+input[[:space:]]*\{/ { in_input=1; next }
+        in_input && /^[[:space:]]*\}/ { in_input=0 }
+        /^[[:space:]]*(tcp|udp)[[:space:]]+dport[[:space:]]+\{[^}]+\}[[:space:]]+accept[[:space:]]*$/ {
+            if (!in_input || $0 !~ direct) exit 1
+            count[$1]++
+        }
+        END { if (!count["tcp"] || count["udp"] > 1) exit 1 }
+    ' "$source" || return 1
 
     direct_tcp="$(firewall_config_direct_ports "$source" tcp)" || return 1
     direct_udp="$(firewall_config_direct_ports "$source" udp)" || return 1
@@ -16268,47 +16373,52 @@ firewall_config_additive_shape_valid() {
 }
 
 firewall_replace_input_direct_ports() {
-    local source="$1" dest="$2" protocol="$3" ports="$4" formatted
+    local source="$1" dest="$2" tcp udp
 
-    ports="$(normalize_port_csv "$ports")" || return 1
-    formatted="$(printf '%s' "$ports" | sed 's/,/, /g')"
-    awk -v protocol="$protocol" -v formatted="$formatted" '
-        function emit_rule() {
-            if (formatted == "") return
-            print "        " protocol " dport { " formatted " } accept"
-            inserted=1
+    tcp="$(normalize_port_csv "$3")" || return 1
+    udp="$(normalize_port_csv "$4")" || return 1
+    # 一次替换两种协议。旧版 UDP 可能位于 DHCP 前，不能再用它定位 TCP。
+    awk -v direct="$FW_DIRECT_PORT_RULE" -v tcp="${tcp//,/, }" -v udp="${udp//,/, }" '
+        # 兼容旧版重复添加额外端口留下的空行，只整理两个受管集合之后的分隔行。
+        after_extra && /^[[:space:]]*$/ { next }
+        { after_extra=0 }
+        $1 == "set" && $2 ~ /^extra_(tcp|udp)_dnat_ports$/ && $3 == "{" { in_extra=1 }
+        in_extra && /^[[:space:]]*}[[:space:]]*$/ {
+            print
+            print ""
+            in_extra=0
+            after_extra=1
+            next
         }
         /^[[:space:]]*chain[[:space:]]+input[[:space:]]*\{/ {
+            if (++chains > 1) exit 1
             in_input=1
             print
             next
         }
         in_input {
-            target="^[[:space:]]*" protocol "[[:space:]]+dport[[:space:]]+\\{[^}]+\\}[[:space:]]+accept[[:space:]]*$"
-            if ($0 ~ target) {
-                seen++
-                if (!inserted && formatted != "") emit_rule()
+            if ($0 ~ direct) {
+                if ($1 == "udp" && ++udp_rules > 1) exit 1
                 next
             }
-            if (formatted != "" && !inserted && protocol == "tcp" && $0 ~ /^[[:space:]]*udp[[:space:]]+dport[[:space:]]+/) emit_rule()
-            if (formatted != "" && !inserted && $0 ~ /^[[:space:]]*meta[[:space:]]+nfproto.*(tcp|udp)[[:space:]]+dport[[:space:]]+/) emit_rule()
-            if (formatted != "" && !inserted && $0 ~ /^[[:space:]]*}[[:space:]]*$/) emit_rule()
-            if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) in_input=0
+            proxy=($1 == "meta" && $2 == "nfproto" && ($4 == "tcp" || $4 == "udp") && $5 == "dport")
+            end_chain=($0 ~ /^[[:space:]]*}[[:space:]]*$/)
+            if (!inserted && (proxy || end_chain)) {
+                if (tcp != "") print "        tcp dport { " tcp " } accept"
+                if (udp != "") print "        udp dport { " udp " } accept"
+                inserted=1
+            }
+            if (end_chain) in_input=0
         }
         { print }
-        END {
-            if (seen > 1) exit 1
-            if (formatted != "" && !inserted) exit 1
-        }
+        END { if (!inserted || in_input) exit 1 }
     ' "$source" > "$dest"
 }
 
-firewall_sync_target_ports() {
-    local add_tcp="${1:-}" add_udp="${2:-}" drop_tcp="${3:-}" drop_udp="${4:-}"
-    local quiet="${5:-0}" default_tcp direct_tcp direct_udp next_tcp next_udp work_dir
+firewall_build_target_config() {
+    local dest="$1" add_tcp="${2:-}" add_udp="${3:-}" drop_tcp="${4:-}" drop_udp="${5:-}"
+    local default_tcp direct_tcp direct_udp next_tcp next_udp
 
-    firewall_active_config_ready_for_sync || return 1
-    [ -f "$FIREWALL_CONFIG" ] || return 0
     firewall_load_state || return 1
     if ! firewall_config_additive_shape_valid \
         "$FIREWALL_CONFIG" "$FW_EXTRA_TCP" "$FW_EXTRA_UDP"; then
@@ -16335,12 +16445,18 @@ firewall_sync_target_ports() {
         return 1
     }
 
+    firewall_replace_input_direct_ports "$FIREWALL_CONFIG" "$dest" "$next_tcp" "$next_udp"
+}
+
+firewall_sync_target_ports() {
+    local quiet="${5:-0}" work_dir
+
+    firewall_active_config_ready_for_sync || return 1
+    [ -f "$FIREWALL_CONFIG" ] || return 0
     prepare_runtime_dir || return 1
-    work_dir="$(mktemp -d "$RUNTIME_DIR/firewall-target-sync.XXXXXX")" || return 1
-    if ! firewall_replace_input_direct_ports \
-        "$FIREWALL_CONFIG" "$work_dir/tcp.nft" tcp "$next_tcp" ||
-        ! firewall_replace_input_direct_ports \
-        "$work_dir/tcp.nft" "$work_dir/firewall.nft" udp "$next_udp" ||
+    # 外层端口事务存在时，由同一快照目录兜底清理被中断的最终同步。
+    work_dir="$(mktemp -d "${ACTIVE_FIREWALL_TRANSITION_DIR:-$RUNTIME_DIR}/firewall-target-sync.XXXXXX")" || return 1
+    if ! firewall_build_target_config "$work_dir/firewall.nft" "${1:-}" "${2:-}" "${3:-}" "${4:-}" ||
         ! firewall_replace_active_config "$work_dir/firewall.nft"; then
         rm -rf "$work_dir"
         return 1
@@ -16365,9 +16481,11 @@ firewall_replace_extra_port_set() {
             inserted=1
         }
         skipping {
-            if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) skipping=0
+            if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) { skipping=0; after_set=1 }
             next
         }
+        after_set && /^[[:space:]]*$/ { next }
+        { after_set=0 }
         $1 == "set" && $2 == target && $3 == "{" {
             seen++
             if (!inserted) emit_set()
@@ -16412,12 +16530,21 @@ firewall_ensure_extra_guard_rule() {
 
 firewall_build_config_with_added_ports() {
     local source="$1" dest="$2" protocols="$3"
-    local work_dir current next protocol direct desired set_name anchor
+    local work_dir current next protocol direct_tcp direct_udp desired set_name anchor
 
     case "$protocols" in tcp|udp|both) ;; *) return 2 ;; esac
+    direct_tcp="$(firewall_config_direct_ports "$source" tcp)" || return 1
+    direct_udp="$(firewall_config_direct_ports "$source" udp)" || return 1
+    if [ "$protocols" != udp ]; then
+        direct_tcp="$(merge_port_csv "$direct_tcp" "$FW_EXTRA_TCP")" || return 1
+    fi
+    if [ "$protocols" != tcp ]; then
+        direct_udp="$(merge_port_csv "$direct_udp" "$FW_EXTRA_UDP")" || return 1
+    fi
     work_dir="$(mktemp -d "$(dirname "$dest")/.firewall-add-build.XXXXXX")" || return 1
     current="$work_dir/current.nft"
-    cp "$source" "$current" || { rm -rf "$work_dir"; return 1; }
+    firewall_replace_input_direct_ports "$source" "$current" "$direct_tcp" "$direct_udp" ||
+        { rm -rf "$work_dir"; return 1; }
     for protocol in tcp udp; do
         [ "$protocols" = "both" ] || [ "$protocols" = "$protocol" ] || continue
         if [ "$protocol" = "tcp" ]; then
@@ -16429,11 +16556,6 @@ firewall_build_config_with_added_ports() {
             set_name=extra_udp_dnat_ports
             anchor=""
         fi
-        direct="$(firewall_config_direct_ports "$current" "$protocol")" || { rm -rf "$work_dir"; return 1; }
-        direct="$(merge_port_csv "$direct" "$desired")" || { rm -rf "$work_dir"; return 1; }
-        next="$work_dir/input-$protocol.nft"
-        firewall_replace_input_direct_ports "$current" "$next" "$protocol" "$direct" || { rm -rf "$work_dir"; return 1; }
-        current="$next"
         next="$work_dir/set-$protocol.nft"
         firewall_replace_extra_port_set "$current" "$next" "$set_name" "$desired" "$anchor" || { rm -rf "$work_dir"; return 1; }
         current="$next"
@@ -16784,10 +16906,16 @@ firewall_prompt_port() {
     printf '%s\n' "$port"
 }
 
+firewall_load_menu_state() {
+    # 未提交的额外端口可能已写入状态文件。展示、查重和计算增删前都要先恢复。
+    firewall_settle_pending_port_transition || return 1
+    firewall_recover_before_sync || return 1
+    firewall_load_state
+}
+
 firewall_add_extra_port() {
     local protocol="$1" port old_tcp old_udp
-    firewall_settle_pending_port_transition || return 1
-    firewall_load_state || return 1
+    firewall_load_menu_state || return 1
     port="$(firewall_prompt_port)" || return 1
     old_tcp="$FW_EXTRA_TCP"
     old_udp="$FW_EXTRA_UDP"
@@ -16820,8 +16948,7 @@ firewall_add_extra_port() {
 
 firewall_remove_extra_port() {
     local protocol="$1" port
-    firewall_settle_pending_port_transition || return 1
-    firewall_load_state || return 1
+    firewall_load_menu_state || return 1
     port="$(firewall_prompt_port)" || return 1
     case "$protocol" in
         tcp)
@@ -16839,8 +16966,7 @@ firewall_remove_extra_port() {
 
 firewall_clear_extra_ports() {
     local answer
-    firewall_settle_pending_port_transition || return 1
-    firewall_load_state || return 1
+    firewall_load_menu_state || return 1
     read -r -p "清空所有额外 TCP/UDP 放行端口？请输入 YES：" answer || return 1
     [ "$answer" = "YES" ] || { info "已取消。"; return 0; }
     FW_EXTRA_TCP=""
@@ -16851,7 +16977,7 @@ firewall_clear_extra_ports() {
 firewall_extra_ports_menu() {
     local opt
     while true; do
-        firewall_load_state || return 1
+        firewall_load_menu_state || return 1
         clear 2>/dev/null || true
         cat <<EOF
 ========================================
@@ -16940,9 +17066,8 @@ firewall_menu() {
     local ssh_known node_tcp_known node_udp_known docker_tcp_known docker_udp_known known_tcp known_udp
     local default_tcp_label
 
-    firewall_settle_pending_port_transition || return 1
     while true; do
-        firewall_load_state || return 1
+        firewall_load_menu_state || return 1
         default_tcp_label="$FW_DEFAULT_TCP"
         if [ ! -f "$FIREWALL_CONFIG" ] || [ -z "$(firewall_config_default_tcp)" ]; then
             default_tcp_label+="（执行 [1] 后生效）"
@@ -17634,11 +17759,8 @@ is_valid_hostname_value() {
 }
 
 hostname_current_value() {
-    if is_systemd && command -v hostnamectl >/dev/null 2>&1; then
-        hostnamectl --static 2>/dev/null || hostname 2>/dev/null
-    else
-        hostname 2>/dev/null
-    fi
+    # hostnamectl --static 读取持久值，不能据此判断运行时主机名已设置成功。
+    hostname 2>/dev/null || cat /proc/sys/kernel/hostname
 }
 
 set_system_hostname() {
@@ -17669,6 +17791,15 @@ hostname_short_name() {
     printf '%s\n' "${1%%.*}"
 }
 
+hostname_hosts_entry_matches() {
+    awk -v begin="$HOSTNAME_BEGIN" -v end="$HOSTNAME_END" -v entry="$1" '
+        $0 == begin { managed=1; next }
+        $0 == end { managed=0; next }
+        managed { count++; if ($0 == entry) found=1 }
+        END { exit !(count == 1 && found) }
+    ' "$HOSTS_PATH"
+}
+
 change_system_hostname() {
     local old new short_name hosts_entry hostname_tmp="" hosts_tmp=""
     local hostname_file_value runtime_value hosts_state
@@ -17689,7 +17820,6 @@ change_system_hostname() {
     new="$(sanitize_paste_input "$new")"
     [ -n "$new" ] || { info "已取消。"; return 0; }
     is_valid_hostname_value "$new" || { err "主机名格式不正确：仅允许字母、数字、点和连字符，长度不超过 64。"; return 1; }
-    [ "$new" != "$old" ] || { info "新旧主机名相同。"; return 0; }
     if [ -L "$HOSTNAME_PATH" ] ||
         { [ -e "$HOSTNAME_PATH" ] && [ ! -f "$HOSTNAME_PATH" ]; }; then
         err "$HOSTNAME_PATH 不是安全的普通文件，已拒绝修改。"
@@ -17700,6 +17830,11 @@ change_system_hostname() {
     short_name="$(hostname_short_name "$new")"
     hosts_entry="127.0.1.1 $new"
     [ "$short_name" = "$new" ] || hosts_entry+=" $short_name"
+    if [ "$new" = "$old" ] && [ -f "$HOSTNAME_PATH" ] &&
+        [ "$(cat "$HOSTNAME_PATH")" = "$new" ] && hostname_hosts_entry_matches "$hosts_entry"; then
+        info "新旧主机名相同。"
+        return 0
+    fi
 
     hostname_tmp="$(mktemp "$(dirname "$HOSTNAME_PATH")/.hostname.vpsbox.XXXXXX")" || {
         err "无法创建 $HOSTNAME_PATH 的临时文件，系统未修改。"
@@ -17743,7 +17878,7 @@ change_system_hostname() {
         return 1
     fi
     hostname_tmp=""
-    if ! set_system_hostname "$new"; then
+    if [ "$new" != "$old" ] && ! set_system_hostname "$new"; then
         rm -f -- "$hosts_tmp"
         hostname_file_value="$(tr -d '\r\n' <"$HOSTNAME_PATH" 2>/dev/null || true)"
         runtime_value="$(hostname_current_value 2>/dev/null || true)"
@@ -17767,7 +17902,7 @@ change_system_hostname() {
 
     hostname_file_value="$(tr -d '\r\n' <"$HOSTNAME_PATH" 2>/dev/null || true)"
     runtime_value="$(hostname_current_value 2>/dev/null || true)"
-    if grep -Fqx "$hosts_entry" "$HOSTS_PATH"; then
+    if hostname_hosts_entry_matches "$hosts_entry"; then
         hosts_state="已发布"
     else
         hosts_state="未检测到目标条目"

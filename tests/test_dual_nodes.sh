@@ -2566,6 +2566,171 @@ setup_node_commit_case() {
     write_ss_state_fixture "$SS_STATE_FILE" 20099
 }
 
+setup_node_firewall_case() {
+    setup_node_commit_case "$1"
+    RUNTIME_DIR="$TEST_TMP/$1/run"
+    FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+    FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
+    mkdir -p "$RUNTIME_DIR"
+    prepare_runtime_dir() { :; }
+    ssh_effective_ports_csv() { echo 22; }
+    ssh_listening_ports_csv() { echo 22; }
+    firewall_active_config_ready_for_sync() { :; }
+    # shellcheck disable=SC2034 # 受管端口和额外端口由脚本的 firewall_sync_target_ports 读取。
+    firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+    # shellcheck disable=SC2034 # 由测试指定节点恢复前后的端口。
+    firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP="$managed_port"; FW_NODE_UDP="$managed_port"; }
+    firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
+    firewall_install_managed_file() { cp "$1" "$2"; }
+    firewall_apply_config_file() { :; }
+    restore_node_files() { :; }
+}
+
+test_node_firewall_snapshot_follows_commit_boundary() {
+    local outcome
+    for outcome in failed committed; do
+        (
+            local managed_port=20099
+            setup_node_firewall_case "firewall-$outcome"
+            FW_ALLOWED_TCP=22,8081,20001
+            FW_ALLOWED_UDP=20001
+            firewall_write_config "$FIREWALL_CONFIG"
+            firewall_refresh_if_enabled() { fail '有端口快照时不得全量刷新'; }
+            firewall_prepare_port_transition 20099 20099 20001 20001
+            firewall_complete_port_transition
+            assert_eq '22,8081,20099' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+            if [ "$outcome" = failed ]; then
+                sync_node_transaction_store() { return 1; }
+                if commit_node_transaction; then fail '提交前同步故障应阻止提交'; fi
+                rollback_active_node_transaction
+                assert_eq "$FW_ALLOWED_TCP" "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+                assert_eq "$FW_ALLOWED_UDP" "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
+            else
+                commit_node_transaction
+                firewall_abort_port_transition
+                assert_eq '22,8081,20099' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+            fi
+            assert_eq '' "$ACTIVE_FIREWALL_TRANSITION_DIR"
+        )
+    done
+}
+
+test_node_finalization_leaves_ssh_snapshot_untouched() {
+    local outcome
+    for outcome in commit rollback; do
+        (
+            local snapshot
+            setup_node_firewall_case "ssh-owner-$outcome"
+            create_ssh_restore_snapshot() { fail '节点事务未结束时不能开始 SSH 切换'; }
+            if begin_ssh_runtime_transaction 22 1 2>/dev/null; then fail 'SSH 和节点事务不应重叠'; fi
+            # 直接构造旧的重叠状态，验证即使绕过入口，节点收尾也不会消费 SSH 的快照。
+            snapshot="$RUNTIME_DIR/firewall-transition.ssh"
+            mkdir "$snapshot"
+            echo original > "$snapshot/firewall.nft"
+            ACTIVE_SSH_FIREWALL_TRANSITION=1
+            ACTIVE_FIREWALL_TRANSITION_DIR="$snapshot"
+            firewall_refresh_if_enabled() { fail 'SSH 待恢复时不能重建防火墙'; }
+            case "$outcome" in
+                commit) commit_node_transaction ;;
+                rollback) rollback_active_node_transaction ;;
+            esac
+            assert_eq 1 "$ACTIVE_SSH_FIREWALL_TRANSITION"
+            assert_eq "$snapshot" "$ACTIVE_FIREWALL_TRANSITION_DIR"
+            assert_eq original "$(cat "$snapshot/firewall.nft")"
+            [ ! -e "$FIREWALL_CONFIG" ] || fail '节点事务不能把 SSH 快照安装到正式路径'
+        )
+    done
+}
+
+test_node_port_ownership_uses_recovered_rules() {
+    (
+        local managed_port=20001
+        setup_node_firewall_case pending-add
+        mkdir -p "$FIREWALL_ROLLBACK_DIR"
+        FW_ALLOWED_TCP=22,20001,20099
+        FW_ALLOWED_UDP=20001
+        firewall_write_config "$FIREWALL_CONFIG"
+        firewall_recover_pending_rollbacks() {
+            FW_ALLOWED_TCP=22,20001
+            firewall_write_config "$FIREWALL_CONFIG"
+        }
+        mark_node_transaction_mutated ports 20099 20099
+        assert_eq 'ports:20099:20099' "$(cat "$NODE_TRANSACTION_DIR/mutated")" \
+            '已撤销的 TCP 端口不能计入节点操作前的放行'
+        firewall_prepare_port_transition 20099 20099 20001 20001
+        rollback_active_node_transaction
+        assert_eq '22,20001' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        assert_eq '20001' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
+    )
+}
+
+test_rejected_node_preparation_skips_firewall_refresh() {
+    local action
+    for action in create delete installed mark_failure; do
+        (
+            set_node_paths "$TEST_TMP/rejected-$action"
+            RUNTIME_DIR="$TEST_TMP/rejected-$action/run"
+            FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+            FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
+            mkdir -p "$RUNTIME_DIR"
+            service_manager_is_active() { return 0; }
+            service_is_enabled() { return 0; }
+            restore_node_files() { : > "$RUNTIME_DIR/restored"; }
+            firewall_prepare_port_transition() { return 1; }
+            firewall_refresh_if_enabled() { : > "$RUNTIME_DIR/refreshed"; }
+            if [ "$action" = delete ]; then
+                if prepare_node_deletion_transaction full 0 20001 20001; then fail '删除应失败'; fi
+            else
+                begin_node_transaction
+                if [ "$action" = installed ]; then
+                    # 首次安装在端口预检之前已写入服务文件，需要恢复原状态。
+                    ensure_node_dependencies() { :; }
+                    singbox_installed() { return 1; }
+                    install_singbox_if_missing() { :; }
+                    install_singbox_for_node_transaction
+                fi
+                if [ "$action" = mark_failure ]; then
+                    sync_node_transaction_store() { return 1; }
+                fi
+                if publish_and_accept_node_creation ss SS 20099 20099 20001 20001; then fail '创建应失败'; fi
+            fi
+            if [ "$action" = installed ]; then
+                [ -f "$RUNTIME_DIR/restored" ] || fail '首次安装后必须恢复服务文件'
+            else
+                [ ! -e "$RUNTIME_DIR/restored" ] || fail "$action 在节点未修改时不得触发停服恢复"
+            fi
+            [ ! -e "$RUNTIME_DIR/refreshed" ] || fail "$action 准备失败后不应再次同步防火墙"
+            [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '节点准备失败应结束本次节点事务'
+        )
+    done
+}
+
+test_interrupted_node_change_only_removes_new_ports() {
+    (
+        local managed_port=20001
+        setup_node_firewall_case interrupted-ports
+        FW_ALLOWED_TCP=22,8081,20001,20099
+        FW_ALLOWED_UDP=20001
+        firewall_write_config "$FIREWALL_CONFIG"
+        mark_node_transaction_mutated ports 20099 20099
+        # 同号 TCP 原先已放行，只有 UDP 是这次新增。模拟新进程仅持有磁盘事务。
+        FW_ALLOWED_TCP=22,8081,20099
+        FW_ALLOWED_UDP=20099
+        firewall_write_config "$FIREWALL_CONFIG"
+        ACTIVE_NODE_BACKUP=""
+        ACTIVE_NODE_TRANSACTION_MUTATED=0
+        firewall_detect_public_listeners() { fail '中断恢复不能重扫公网端口'; }
+        recover_pending_node_transaction
+        assert_eq '22,8081,20001,20099' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        assert_eq '20001' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
+        # 旧版空标记没有端口归属信息，不猜测删除。
+        mkdir -p "$NODE_TRANSACTION_DIR"
+        : > "$NODE_TRANSACTION_DIR/mutated"
+        restore_node_firewall_ports
+        assert_eq '22,8081,20001,20099' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+    )
+}
+
 test_node_commit_preparation_failures_do_not_publish_marker() {
     local fault
     for fault in mktemp chown chmod sync publish cleanup; do
@@ -3452,6 +3617,11 @@ main() {
         test_node_commit_pending_cleanup_failure_keeps_committed_state
         test_node_commit_marker_sync_failure_keeps_active_transaction
         test_node_commit_preparation_failures_do_not_publish_marker
+        test_node_firewall_snapshot_follows_commit_boundary
+        test_node_finalization_leaves_ssh_snapshot_untouched
+        test_node_port_ownership_uses_recovered_rules
+        test_rejected_node_preparation_skips_firewall_refresh
+        test_interrupted_node_change_only_removes_new_ports
         test_node_commit_uses_publication_postcondition
         test_node_commit_marker_flush_failure_retains_committed_material
         test_node_commit_directory_cleanup_failure_is_retryable

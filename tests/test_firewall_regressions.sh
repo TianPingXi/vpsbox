@@ -1168,6 +1168,60 @@ test_additive_config_builder_creates_first_udp_rule_and_set() {
         "UDP Docker DNAT 放行规则应恰好一条"
 }
 
+test_extra_port_actions_use_recovered_state() {
+    (
+        local log="$TEST_TMP/extra-recovered.log" pending=1
+        : > "$log"
+        FIREWALL_ROLLBACK_DIR="$TEST_TMP/extra-recovered"
+        mkdir -p "$FIREWALL_ROLLBACK_DIR"
+        firewall_recover_pending_rollbacks() { pending=0; }
+        firewall_load_state() {
+            FW_EXTRA_TCP=9100
+            FW_EXTRA_UDP=9200
+            if [ "$pending" = 1 ]; then FW_EXTRA_TCP=9100,9101; fi
+        }
+        firewall_control_plane_present() { :; }
+        firewall_apply_added_ports() {
+            printf '%s|%s|%s|%s\n' "$3" "$4" "$FW_EXTRA_TCP" "$FW_EXTRA_UDP" > "$log"
+        }
+        firewall_commit_port_state() { printf '%s|%s\n' "$FW_EXTRA_TCP" "$FW_EXTRA_UDP" > "$log"; }
+
+        # 上次写入的 9101 未提交。重试时必须重新添加，不能提前判为重复。
+        firewall_add_extra_port tcp <<< 9101
+        assert_eq '9100|9200|9100,9101|9200' "$(cat "$log")" '同端口重试应重新发布'
+        pending=1
+        firewall_add_extra_port udp <<< 9201
+        assert_eq '9100|9200|9100|9200,9201' "$(cat "$log")" '新增其他端口时不得带入 9101'
+        pending=1
+        firewall_remove_extra_port tcp <<< 9100
+        assert_eq '|9200' "$(cat "$log")" '删除已提交端口时不得重新放行 9101'
+        pending=1
+        firewall_clear_extra_ports <<< YES
+        assert_eq 0 "$pending"
+        assert_eq '|' "$(cat "$log")"
+        pending=1
+        firewall_extra_ports_menu <<< 0 > "$log"
+        assert_file_contains "$log" 'TCP：9100$'
+        assert_file_not_contains "$log" '9101'
+    )
+}
+
+test_extra_port_recovery_failure_stops_before_state_read() {
+    (
+        FIREWALL_ROLLBACK_DIR="$TEST_TMP/extra-recovery-failed"
+        mkdir -p "$FIREWALL_ROLLBACK_DIR"
+        forbid_init
+        firewall_recover_pending_rollbacks() { return 1; }
+        firewall_load_state() { forbid '恢复失败后不应读取未提交的端口'; return 1; }
+        if firewall_menu <<< 0; then fail '主菜单应拒绝展示未恢复的端口'; fi
+        if firewall_extra_ports_menu <<< 0; then fail '额外端口菜单应拒绝展示未恢复的端口'; fi
+        if firewall_add_extra_port tcp <<< 9101; then fail '恢复失败时不得添加'; fi
+        if firewall_remove_extra_port tcp <<< 9100; then fail '恢复失败时不得删除'; fi
+        if firewall_clear_extra_ports <<< YES; then fail '恢复失败时不得清空'; fi
+        assert_no_forbidden
+    )
+}
+
 test_adding_port_uses_lightweight_commit_path() {
     (
         local log="$TEST_TMP/additive-route.log"
@@ -1990,6 +2044,473 @@ test_enabled_firewall_sync_recreates_missing_rollback_store() {
     )
 }
 
+test_incremental_rules_match_full_generation() {
+    (
+        local current="$TEST_TMP/current.nft" next="$TEST_TMP/next.nft" expected="$TEST_TMP/expected.nft"
+        local protocol
+        FW_ALLOWED_TCP=22
+        FW_ALLOWED_UDP=''
+        FW_EXTRA_TCP=''
+        FW_EXTRA_UDP=''
+        firewall_write_config "$current"
+        for protocol in tcp udp both; do
+            case "$protocol" in
+                tcp) FW_EXTRA_TCP=9011 ;;
+                udp) FW_EXTRA_UDP=9021 ;;
+                both) FW_EXTRA_TCP=9011,9012; FW_EXTRA_UDP=9021,9022 ;;
+            esac
+            firewall_build_config_with_added_ports "$current" "$next" "$protocol"
+            FW_ALLOWED_TCP="22,$FW_EXTRA_TCP"
+            FW_ALLOWED_UDP="$FW_EXTRA_UDP"
+            firewall_write_config "$expected"
+            cmp -s "$next" "$expected" || fail "$protocol 增量规则应与完整生成逐字一致"
+            mv "$next" "$current"
+        done
+    )
+}
+
+test_docker_proxy_listener_family_is_preserved() {
+    (
+        local other=0
+        firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+        firewall_validate_docker_connection() { printf -v "$1" %s 1; }
+        firewall_collect_docker_container_ports() {
+            firewall_record_docker_public_binding tcp 0.0.0.0 9101
+            firewall_record_docker_public_binding udp :: 9102
+            firewall_record_docker_public_binding tcp 0.0.0.0 9103
+            firewall_record_docker_public_binding tcp :: 9103
+        }
+        firewall_collect_docker_network_bridges() { FW_DOCKER_BRIDGES=docker0; }
+        firewall_docker_daemon_identity_unchanged() { :; }
+        ss() {
+            if [ "$2" != -6 ]; then
+                echo 'tcp LISTEN 0 128 0.0.0.0:9101 0.0.0.0:* users:(("docker-proxy",pid=1,fd=1))'
+                echo 'tcp LISTEN 0 128 0.0.0.0:9103 0.0.0.0:* users:(("docker-proxy",pid=2,fd=1))'
+            fi
+            if [ "$2" != -4 ]; then
+                echo 'udp UNCONN 0 0 [::]:9102 [::]:* users:(("docker-proxy",pid=3,fd=1))'
+                echo 'tcp LISTEN 0 128 [::]:9103 [::]:* users:(("docker-proxy",pid=4,fd=1))'
+                if [ "$other" = 1 ]; then echo 'tcp LISTEN 0 128 [::]:9101 [::]:* users:(("web",pid=5,fd=1))'; fi
+            fi
+        }
+        firewall_detect_allowed_ports
+        assert_eq '22,80,443,8443' "$FW_ALLOWED_TCP"
+        assert_eq '' "$FW_ALLOWED_UDP"
+        assert_eq '9101,9103' "$FW_DOCKER_PROXY4_TCP"
+        assert_eq 9103 "$FW_DOCKER_PROXY6_TCP"
+        assert_eq 9102 "$FW_DOCKER_PROXY6_UDP"
+        other=1
+        firewall_detect_allowed_ports
+        assert_eq '22,80,443,8443,9101' "$FW_ALLOWED_TCP" '同号独立服务不能被过滤'
+    )
+}
+
+test_ssh_safe_snapshot_keeps_one_direct_rule() {
+    (
+        local config="$TEST_TMP/safe.nft" live="$TEST_TMP/live.nft"
+        FW_ALLOWED_TCP='80,443'
+        FW_ALLOWED_UDP=9012
+        firewall_write_config "$config"
+        firewall_write_ssh_safe_snapshot "$config" "$config" 23333
+        firewall_config_additive_shape_valid "$config" '' '' || fail '补齐 SSH 后应能继续增量操作'
+        assert_eq '80,443,23333' "$(firewall_config_direct_ports "$config" tcp)"
+        printf '%s\n' 'table inet vpsbox {' ' chain input {' '  tcp dport 443 accept' \
+            '  tcp dport 9000 ip saddr 192.0.2.1 accept' \
+            '  meta nfproto ipv4 tcp dport 8080 accept' ' }' '}' > "$live"
+        firewall_write_ssh_safe_snapshot "$live" "$live" 23333
+        assert_eq '443,23333' "$(firewall_config_direct_ports "$live" tcp)"
+        assert_eq 1 "$(grep -Ec '^[[:space:]]*tcp dport \{' "$live")"
+        assert_file_contains "$live" 'tcp dport 9000 ip saddr 192.0.2.1 accept'
+        assert_file_contains "$live" 'meta nfproto ipv4 tcp dport 8080 accept'
+    )
+}
+
+setup_ssh_firewall_transition() {
+    RUNTIME_DIR="$TEST_TMP/$1"
+    FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+    mkdir -p "$RUNTIME_DIR"
+    FW_ALLOWED_TCP="${2:-22,8081}"
+    FW_ALLOWED_UDP=9012
+    firewall_write_config "$FIREWALL_CONFIG"
+    prepare_runtime_dir() { :; }
+    ssh_effective_ports_csv() { echo 22; }
+    ssh_listening_ports_csv() { echo "$listening"; }
+    firewall_active_config_ready_for_sync() { :; }
+    firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+    firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+    firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
+    firewall_install_managed_file() { cp "$1" "$2"; }
+    firewall_apply_config_file() { :; }
+    firewall_runtime_enabled() { return 0; }
+    firewall_detect_docker_ports() { :; }
+    firewall_detect_public_listeners() { FW_PUBLIC_TCP=8082; FW_PUBLIC_UDP=''; }
+    create_ssh_restore_snapshot() { printf -v "$1" %s "$RUNTIME_DIR/ssh"; }
+    remove_ssh_restore_snapshot() { :; }
+    fail2ban_installed() { return 1; }
+}
+
+test_ssh_transition_snapshots_recovered_firewall() {
+    (
+        RUNTIME_DIR="$TEST_TMP/ssh-pending"
+        FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
+        FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+        FIREWALL_STATE_FILE="$RUNTIME_DIR/firewall.env"
+        mkdir -p "$FIREWALL_ROLLBACK_DIR"
+        : > "$FIREWALL_STATE_FILE"
+        FW_ALLOWED_TCP=22,8081
+        firewall_write_config "$RUNTIME_DIR/committed"
+        FW_ALLOWED_TCP=22,8081,9101
+        firewall_write_config "$FIREWALL_CONFIG"
+        # 上次新增端口在写入文件后中断。恢复后 9101 不应再进入 SSH 回滚快照。
+        firewall_recover_pending_rollbacks() { cp "$RUNTIME_DIR/committed" "$FIREWALL_CONFIG"; }
+        firewall_runtime_enabled() { :; }
+        firewall_prepare_rollback_store() { :; }
+        prepare_runtime_dir() { :; }
+        firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+        ssh_effective_ports_csv() { echo 22; }
+        ssh_listening_ports_csv() { echo 22; }
+        firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+        firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
+        firewall_install_managed_file() { cp "$1" "$2"; }
+        firewall_apply_config_file() { cp "$1" "$RUNTIME_DIR/live"; }
+        ssh_firewall_transition_begin 49222
+        assert_eq '22,8081,49222' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        ssh_firewall_transition_abort
+        cmp -s "$RUNTIME_DIR/committed" "$FIREWALL_CONFIG" || fail 'SSH 回滚重新写入了已撤销的端口'
+        cmp -s "$RUNTIME_DIR/committed" "$RUNTIME_DIR/live" || fail '运行规则未恢复到上次提交状态'
+    )
+}
+
+test_rejected_transition_does_not_apply_firewall() {
+    local fault
+    for fault in inactive missing_state recovery shape check; do
+        (
+            RUNTIME_DIR="$TEST_TMP/blocked-$fault"
+            FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
+            FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+            FIREWALL_STATE_FILE="$RUNTIME_DIR/firewall.env"
+            mkdir -p "$FIREWALL_ROLLBACK_DIR"
+            [ "$fault" = missing_state ] || : > "$FIREWALL_STATE_FILE"
+            FW_ALLOWED_TCP=8081
+            firewall_write_config "$FIREWALL_CONFIG"
+            cp "$FIREWALL_CONFIG" "$RUNTIME_DIR/before"
+            firewall_runtime_enabled() { [ "$fault" != inactive ]; }
+            firewall_recover_pending_rollbacks() { [ "$fault" != recovery ]; }
+            firewall_prepare_rollback_store() { :; }
+            prepare_runtime_dir() { :; }
+            firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+            firewall_config_additive_shape_valid() { [ "$fault" != shape ]; }
+            ssh_effective_ports_csv() { echo 22; }
+            ssh_listening_ports_csv() { echo 22; }
+            firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
+            firewall_install_managed_file() { echo install >> "$RUNTIME_DIR/writes"; }
+            firewall_apply_config_file() { echo apply >> "$RUNTIME_DIR/writes"; }
+            nft() { [ "$1" = -c ] || echo apply >> "$RUNTIME_DIR/writes"; return 1; }
+            if ssh_firewall_transition_begin 49222 2>/dev/null; then fail "$fault 应取消切换"; fi
+            [ ! -e "$RUNTIME_DIR/writes" ] || fail "$fault 预检失败时不应写入或重载防火墙"
+            cmp -s "$RUNTIME_DIR/before" "$FIREWALL_CONFIG" || fail '拒绝切换后磁盘配置发生变化'
+            assert_eq '' "$ACTIVE_FIREWALL_TRANSITION_DIR"
+            assert_eq 0 "$ACTIVE_SSH_FIREWALL_TRANSITION"
+        )
+    done
+}
+
+test_failed_transition_preserves_rescue_backup() {
+    (
+        local backup
+        RUNTIME_DIR="$TEST_TMP/transition-rescue"
+        FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+        FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
+        ACTIVE_FIREWALL_TRANSITION_DIR="$RUNTIME_DIR/firewall-transition.test"
+        mkdir -p "$FIREWALL_ROLLBACK_DIR" "$ACTIVE_FIREWALL_TRANSITION_DIR"
+        echo old > "$FIREWALL_CONFIG"
+        echo new > "$ACTIVE_FIREWALL_TRANSITION_DIR/target.nft"
+        nft() { [ "$1" = -c ]; }
+        firewall_install_managed_file() {
+            [[ "$1" == */target.nft ]] || return 1
+            cp "$1" "$2"
+        }
+        if firewall_replace_active_config "$ACTIVE_FIREWALL_TRANSITION_DIR/target.nft" 2>/dev/null; then
+            fail '规则应用和旧配置写回均失败时不能报告成功'
+        fi
+        firewall_discard_port_transition
+        backup="$(find "$FIREWALL_ROLLBACK_DIR" -name 'firewall-config-backup.*' -print -quit)"
+        [ -n "$backup" ] || fail '快照清理误删了未能写回的持久备份'
+        assert_file_contains "$backup" '^old$'
+    )
+}
+
+test_port_transition_interrupt_only_rolls_back_published_rules() {
+    local owner stage dir rc
+    for owner in ssh node; do
+        for stage in mark build check copy applying applied final; do
+            if [ "$stage" = mark ] && [ "$owner" != node ]; then continue; fi
+            dir="$TEST_TMP/interrupt-$owner-$stage"
+            mkdir -p "$dir/rollback" "$dir/node"
+            : > "$dir/events"
+            rc=0
+            (
+                RUNTIME_DIR="$dir"
+                FIREWALL_CONFIG="$dir/firewall.nft"
+                FIREWALL_ROLLBACK_DIR="$dir/rollback"
+                NODE_TRANSACTION_DIR="$dir/node"
+                FW_ALLOWED_TCP=22,8081
+                firewall_write_config "$FIREWALL_CONFIG"
+                firewall_active_config_ready_for_sync() { :; }
+                firewall_recover_before_sync() { :; }
+                prepare_runtime_dir() { :; }
+                firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+                firewall_detect_managed_ports() {
+                    if [ "$stage" = build ] && [ ! -e "$dir/sent" ]; then
+                        : > "$dir/sent"
+                        kill -INT "$BASHPID"
+                    fi
+                    FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''
+                }
+                ssh_effective_ports_csv() { echo 22; }
+                ssh_listening_ports_csv() { echo 22; }
+                firewall_runtime_enabled() { :; }
+                chown() { :; }
+                cp() {
+                    if [ "$stage" = copy ] && [[ "$1" == */target.nft ]]; then
+                        kill -INT "$BASHPID"
+                    fi
+                    command cp "$@"
+                }
+                mv() {
+                    echo install >> "$dir/events"
+                    command mv "$@"
+                }
+                firewall_apply_config_file() { echo restore >> "$dir/events"; }
+                nft() {
+                    if [ "$1" = -c ] && [ "$stage" = check ] && [ ! -e "$dir/sent" ]; then
+                        : > "$dir/sent"
+                        kill -INT "$BASHPID"
+                    elif [ "$1" = -f ]; then
+                        if [ "$stage" = applying ] ||
+                            { [ "$stage" = final ] && [ -e "$dir/applied" ]; }; then
+                            kill -INT "$BASHPID"
+                        fi
+                        : > "$dir/applied"
+                    fi
+                }
+                cleanup_vpsbox_lock() { :; }
+                cleanup_vpsbox_runtime_service_transactions() { :; }
+                rollback_pending_vpsbox_update() { :; }
+                rollback_active_singbox_update() { :; }
+                create_ssh_restore_snapshot() { printf -v "$1" %s "$dir/ssh"; }
+                remove_ssh_restore_snapshot() { : > "$dir/cleaned"; }
+                restore_ssh_runtime_snapshot() { echo ssh >> "$dir/events"; }
+                fail2ban_installed() { return 1; }
+                node_transaction_dir_valid() { :; }
+                node_transaction_commit_state() { return 1; }
+                restore_node_files() { echo node >> "$dir/events"; }
+                remove_node_transaction_dir() { : > "$dir/cleaned"; }
+                firewall_refresh_if_enabled() { echo refresh >> "$dir/events"; }
+                install_lock_cleanup_traps
+                if [ "$owner" = ssh ]; then
+                    begin_ssh_runtime_transaction 22 1 || exit 2
+                    ssh_firewall_transition_begin 49222 || exit 3
+                    if [ "$stage" = final ]; then ssh_firewall_transition_finish || exit 4; fi
+                else
+                    # shellcheck disable=SC2034 # EXIT 清理从被测脚本读取活动节点事务。
+                    ACTIVE_NODE_BACKUP="$NODE_TRANSACTION_DIR" ACTIVE_NODE_TRANSACTION_MUTATED=0
+                    : > "$NODE_TRANSACTION_DIR/pending"
+                    sync_node_transaction_store() {
+                        if [ "$stage" = mark ]; then kill -INT "$BASHPID"; fi
+                    }
+                    publish_staged_node() {
+                        if [ "$stage" = applied ]; then kill -INT "$BASHPID"; fi
+                    }
+                    check_node_config_set() { :; }
+                    setup_service() { :; }
+                    restart_singbox_cleanly() { :; }
+                    verify_all_node_runtime() { :; }
+                    commit_node_transaction() { exit 7; }
+                    publish_and_accept_node_creation ss SS 49222 49222 '' '' || exit 6
+                    exit 8
+                fi
+                [ "$stage" = applied ] || exit 5
+                kill -INT "$BASHPID"
+            ) || rc=$?
+            assert_eq 130 "$rc" "$owner $stage 应触发中断清理"
+            [ -e "$dir/cleaned" ] || fail "$owner $stage 未清理外层事务"
+            if [ "$stage" = applying ] || [ "$stage" = applied ] || [ "$stage" = final ]; then
+                assert_file_contains "$dir/events" '^restore$' '规则发布后仍须恢复快照'
+            else
+                assert_empty_file "$dir/events" "$owner $stage 中断时不得重载防火墙或恢复未修改的服务"
+            fi
+            if [ "$owner" = node ]; then
+                if [ "$stage" = applied ] || [ "$stage" = final ]; then
+                    assert_file_contains "$dir/events" '^node$' '开始发布节点后必须恢复节点文件'
+                else
+                    assert_file_not_contains "$dir/events" '^node$' '仅修改端口时不应停止节点服务'
+                fi
+            fi
+            assert_eq '22,8081' "$(firewall_config_direct_ports "$dir/firewall.nft" tcp)"
+            if compgen -G "$dir/firewall-transition.*" >/dev/null ||
+                compgen -G "$dir/firewall-target-sync.*" >/dev/null ||
+                compgen -G "$dir/.vpsbox-firewall.*" >/dev/null ||
+                compgen -G "$dir/rollback/firewall-config-backup.*" >/dev/null; then
+                fail "$owner $stage 中断后不应残留端口切换材料"
+            fi
+        done
+    done
+}
+
+test_legacy_extra_set_spacing_is_normalized_across_protocols() {
+    (
+        setup_ssh_firewall_transition legacy-spacing
+        local expected="$RUNTIME_DIR/expected" legacy="$RUNTIME_DIR/old"
+        FW_ALLOWED_TCP=22,8081,9101,9102
+        FW_EXTRA_TCP=9101,9102
+        FW_EXTRA_UDP=9012
+        firewall_write_config "$expected"
+        # 旧版每次替换集合都多留一个空行，两个协议都可能有残留。
+        awk '/set extra_(tcp|udp)_dnat_ports / { extra=1 }
+             { print }
+             extra && /^[[:space:]]*}/ { print ""; print ""; extra=0 }' "$expected" > "$legacy"
+        cp "$legacy" "$FIREWALL_CONFIG"
+        firewall_load_state() { FW_EXTRA_TCP=9101,9102; FW_EXTRA_UDP=9012; }
+        firewall_sync_target_ports '' '' '' '' 1
+        cmp -s "$expected" "$FIREWALL_CONFIG" || fail '端口同步后旧版集合多余空行仍存在'
+        FW_EXTRA_UDP=9012,9103
+        FW_ALLOWED_UDP=9012,9103
+        firewall_write_config "$expected"
+        firewall_build_config_with_added_ports "$legacy" "$FIREWALL_CONFIG" udp
+        cmp -s "$expected" "$FIREWALL_CONFIG" || fail '只加 UDP 时也应清理旧版 TCP 集合多余空行'
+    )
+}
+
+test_legacy_ssh_snapshot_merges_only_direct_tcp_rules() {
+    (
+        local original dest port
+        FW_DOCKER_PROXY6_TCP=9001
+        setup_ssh_firewall_transition ssh-legacy
+        original="$RUNTIME_DIR/original"
+        dest="$RUNTIME_DIR/safe"
+        # 旧版补 SSH 快照时会把第二条普通 TCP 规则追加到 input 末尾。
+        awk '/chain input / { input=1 }
+             input && /^[[:space:]]*}/ {
+                 print "        tcp dport 9000 ip saddr 192.0.2.1 accept"
+                 print "        tcp dport { 2222 } accept"
+                 input=0
+             }
+             { print }' "$FIREWALL_CONFIG" > "$original"
+        for port in 2222 23333; do
+            firewall_write_ssh_safe_snapshot "$original" "$dest" "$port"
+            assert_eq 1 "$(grep -Ec '^[[:space:]]*tcp dport \{' "$dest")"
+            assert_eq "$(merge_port_csv 22,2222,8081 "$port")" "$(firewall_config_direct_ports "$dest" tcp)"
+            assert_file_contains "$dest" 'tcp dport 9000 ip saddr 192.0.2.1 accept'
+            assert_file_contains "$dest" 'meta nfproto ipv6 tcp dport \{ 9001 \} accept'
+            assert_eq 9012 "$(firewall_config_direct_ports "$dest" udp)"
+        done
+        cp "$original" "$FIREWALL_CONFIG"
+        firewall_sync_target_ports 23333 '' '' '' 1
+        cmp -s "$dest" "$FIREWALL_CONFIG" || fail '旧版多条 TCP 规则应可直接增量更新'
+        sed 's/tcp dport { 2222 }/udp dport { 2222 }/' "$original" > "$dest"
+        if firewall_config_additive_shape_valid "$dest" '' ''; then fail '不应放宽多条 UDP 规则的校验'; fi
+    )
+}
+
+test_legacy_direct_ports_match_template_after_one_update() {
+    (
+        local legacy expected
+        setup_ssh_firewall_transition old-order
+        legacy="$RUNTIME_DIR/legacy"
+        expected="$RUNTIME_DIR/expected"
+        cp "$FIREWALL_CONFIG" "$expected"
+        # 旧版把普通规则写在 DHCP 前。首次增量更新就应与完整生成一致。
+        awk '/meta nfproto ipv4 udp sport/ {
+                print "        tcp dport { 22, 8081 } accept"
+                print "        udp dport { 9012 } accept"
+             }
+             !/^[[:space:]]*(tcp|udp) dport /' "$expected" > "$legacy"
+        cp "$legacy" "$FIREWALL_CONFIG"
+        firewall_sync_target_ports '' '' '' '' 1
+        cmp -s "$expected" "$FIREWALL_CONFIG" || fail '首次端口同步未能恢复模板顺序'
+        FW_EXTRA_TCP=9001
+        FW_ALLOWED_TCP=22,8081,9001
+        firewall_write_config "$expected"
+        firewall_build_config_with_added_ports "$legacy" "$FIREWALL_CONFIG" tcp
+        cmp -s "$expected" "$FIREWALL_CONFIG" || fail '只添加 TCP 时也应恢复普通端口顺序'
+    )
+}
+
+test_ssh_abort_preserves_unrelated_rules() {
+    (
+        local listening=22
+        setup_ssh_firewall_transition ssh-abort
+        ssh_firewall_transition_begin 49222
+        listening=2222
+        ssh_firewall_transition_abort
+        assert_eq '22,2222,8081' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        assert_eq 9012 "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
+        firewall_config_additive_shape_valid "$FIREWALL_CONFIG" '' ''
+    )
+}
+
+test_ssh_rollback_retains_snapshot_until_full_recovery() {
+    local fault
+    for fault in service config listeners fail2ban install apply cleanup preexisting; do
+        (
+            local listening=22 original=22,8081 snapshot
+            [ "$fault" != preexisting ] || original=22,8081,49222
+            setup_ssh_firewall_transition "ssh-retry-$fault" "$original"
+            begin_ssh_runtime_transaction 22 1
+            ssh_firewall_transition_begin 49222
+            ssh_firewall_transition_finish
+            snapshot="$ACTIVE_FIREWALL_TRANSITION_DIR/firewall.nft"
+            cp "$snapshot" "$RUNTIME_DIR/before"
+            restore_ssh_runtime_snapshot() { [ "$fault" != service ]; }
+            ssh_effective_ports_csv() { [ "$fault" != config ] || return 1; echo 22; }
+            ssh_listening_ports_csv() { [ "$fault" != listeners ] || return 1; echo "$listening"; }
+            firewall_install_managed_file() { [ "$fault" != install ] || return 1; cp "$1" "$2"; }
+            firewall_apply_config_file() { [ "$fault" != apply ]; }
+            remove_ssh_restore_snapshot() { [ "$fault" != cleanup ]; }
+            if [ "$fault" = fail2ban ]; then
+                mark_active_ssh_fail2ban_mutated
+                restore_ssh_fail2ban_snapshot() { [ "$fault" != fail2ban ]; }
+            fi
+            listening=22,49222
+            if [ "$fault" = preexisting ]; then fault=service; fi
+            if rollback_active_ssh_transaction 2>/dev/null; then fail "$fault 失败时不得宣称已恢复"; fi
+            assert_eq 1 "$ACTIVE_SSH_FIREWALL_TRANSITION" "$fault 失败后必须保留端口切换"
+            [ -n "$ACTIVE_SSH_TRANSACTION_DIR" ] && cmp -s "$RUNTIME_DIR/before" "$snapshot" ||
+                fail "$fault 失败后原始快照必须保持不变"
+            assert_eq '22,8081,49222' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+            fault=none
+            listening=22
+            rollback_active_ssh_transaction
+            assert_eq "$original" "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+            assert_eq 9012 "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)"
+            assert_eq '' "$ACTIVE_SSH_TRANSACTION_DIR$ACTIVE_FIREWALL_TRANSITION_DIR"
+            assert_eq 0 "$ACTIVE_SSH_FIREWALL_TRANSITION"
+            [ ! -e "$snapshot" ] || fail '完整恢复后应移除端口快照'
+        )
+    done
+}
+
+test_incomplete_ssh_recovery_cannot_be_bypassed() {
+    (
+        local listening=22
+        setup_ssh_firewall_transition ssh-retry-menu
+        begin_ssh_runtime_transaction 22 1
+        ssh_firewall_transition_begin 49222
+        restore_ssh_runtime_snapshot() { return 1; }
+        ssh_listening_ports_csv() { return 1; }
+        cleanup_vpsbox_runtime_host_transactions "" 2>/dev/null
+        assert_eq '22,8081,49222' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        ssh_listening_ports_csv() { echo 22; }
+        if firewall_settle_pending_port_transition 2>/dev/null; then fail '防火墙菜单绕过了 SSH 恢复失败'; fi
+        [ -f "$ACTIVE_FIREWALL_TRANSITION_DIR/firewall.nft" ] || fail '不能提前清理 SSH 端口快照'
+        restore_ssh_runtime_snapshot() { return 0; }
+        firewall_settle_pending_port_transition
+        assert_eq '22,8081' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
+        assert_eq '' "$ACTIVE_SSH_TRANSACTION_DIR$ACTIVE_FIREWALL_TRANSITION_DIR"
+    )
+}
+
 test_internal_port_transition_preserves_unrelated_public_ports() {
     (
         local case_dir="$TEST_TMP/target-transition"
@@ -2110,6 +2631,8 @@ main() {
         test_additive_config_builder_adds_tcp_without_rebuilding_other_rules
         test_additive_config_builder_creates_first_udp_rule_and_set
         test_adding_port_uses_lightweight_commit_path
+        test_extra_port_actions_use_recovered_state
+        test_extra_port_recovery_failure_stops_before_state_read
         test_duplicate_extra_ports_are_noop_with_clear_message
         test_apply_without_rollback_watchdog_must_not_touch_firewall
         test_unchanged_firewall_skips_confirmation_and_mutation
@@ -2126,6 +2649,19 @@ main() {
         test_disabled_firewall_port_transition_skips_rollback_store
         test_enabled_firewall_sync_recreates_missing_rollback_store
         test_internal_port_transition_preserves_unrelated_public_ports
+        test_incremental_rules_match_full_generation
+        test_docker_proxy_listener_family_is_preserved
+        test_ssh_safe_snapshot_keeps_one_direct_rule
+        test_ssh_transition_snapshots_recovered_firewall
+        test_rejected_transition_does_not_apply_firewall
+        test_failed_transition_preserves_rescue_backup
+        test_port_transition_interrupt_only_rolls_back_published_rules
+        test_legacy_extra_set_spacing_is_normalized_across_protocols
+        test_legacy_ssh_snapshot_merges_only_direct_tcp_rules
+        test_legacy_direct_ports_match_template_after_one_update
+        test_ssh_abort_preserves_unrelated_rules
+        test_ssh_rollback_retains_snapshot_until_full_recovery
+        test_incomplete_ssh_recovery_cannot_be_bypassed
     )
 
     for name in "${required[@]}"; do

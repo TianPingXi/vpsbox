@@ -2929,6 +2929,44 @@ test_main_ssh_port_is_inserted_before_match_without_global_port() {
     )
 }
 
+test_ufw_status_locale_and_query_errors() {
+    (
+        local sample calls="$TEST_TMP/ufw.calls" output="$TEST_TMP/ufw.warn"
+        # shellcheck disable=SC2034 # 访问控制检查读取目标端口。
+        SSH_TARGET_PORT=49222
+        ufw() {
+            echo "$1" >> "$calls"
+            case "$sample" in
+                localized)
+                    if [ "${LC_ALL:-}" = C ] && [ "${LANGUAGE:-}" = C ]; then
+                        echo 'Status: active'
+                    else
+                        echo '状态： 激活'
+                    fi ;;
+                error) echo 'Status: inactive'; return 1 ;;
+                invalid) echo 'unknown' ;;
+                inactive) echo 'Status: inactive' ;;
+            esac
+        }
+        firewall-cmd() { return 1; }
+        getenforce() { echo Disabled; }
+        firewall_firewalld_enabled_or_active() { return 1; }
+        firewall_native_service_enabled() { return 1; }
+        nft() { return 1; }
+        for sample in localized error invalid; do
+            if firewall_check_conflicts > "$output" 2>&1; then fail "UFW $sample 不应允许启用防火墙"; fi
+            : > "$calls"
+            validate_ssh_access_controls > "$output" 2>&1
+            assert_file_contains "$output" 'UFW.*人工确认'
+            assert_eq status "$(cat "$calls")" 'SSH 检查只应查询 UFW 一次'
+        done
+        sample=inactive
+        firewall_check_conflicts
+        validate_ssh_access_controls > "$output" 2>&1
+        assert_file_not_contains "$output" UFW
+    )
+}
+
 test_active_ufw_and_firewalld_unrecognized_rules_warn() {
     (
         local ufw_active=1 ufw_allow_target=0
@@ -3474,6 +3512,38 @@ test_hostname_partial_failure_reports_current_state_without_restore_claim() {
             '当前状态：.*hostname=new[.]example；运行时主机名=new[.]example；.*hosts=未发布'
         assert_file_not_contains "$output" '恢复' \
             "没有执行回滚时不得声称已恢复或尝试恢复"
+
+        change_system_hostname <<< "new.example" >/dev/null
+        assert_file_contains "$HOSTS_PATH" '^127[.]0[.]1[.]1 new[.]example new$' "同名重试应补齐 hosts"
+        assert_file_contains "$HOSTS_PATH" '^192[.]0[.]2[.]10 user-entry$'
+        set_system_hostname() { fail '三处一致时不得重复设置主机名'; }
+        change_system_hostname <<< "new.example" >/dev/null
+    )
+}
+
+test_hostname_checks_runtime_and_managed_block() {
+    (
+        local runtime_hostname=old.example
+        HOSTNAME_PATH="$TEST_TMP/hostname-static"
+        HOSTS_PATH="$TEST_TMP/hostname-hosts"
+        is_systemd() { return 0; }
+        hostnamectl() {
+            case "$1" in
+                --static) cat "$HOSTNAME_PATH" ;;
+                set-hostname) runtime_hostname="$2" ;;
+                *) return 1 ;;
+            esac
+        }
+        hostname() { echo "$runtime_hostname"; }
+        echo new.example > "$HOSTNAME_PATH"
+        printf '%s\n' '127.0.1.1 new.example new' "$HOSTNAME_BEGIN" '127.0.1.1 old.example old' "$HOSTNAME_END" > "$HOSTS_PATH"
+        change_system_hostname <<< "new.example" >/dev/null
+        assert_eq new.example "$runtime_hostname"
+        assert_file_not_contains "$HOSTS_PATH" 'old[.]example'
+        assert_eq 2 "$(grep -Fxc '127.0.1.1 new.example new' "$HOSTS_PATH")"
+        echo old.example > "$HOSTNAME_PATH"
+        change_system_hostname <<< "new.example" >/dev/null
+        assert_eq new.example "$(cat "$HOSTNAME_PATH")"
     )
 }
 
@@ -3938,6 +4008,7 @@ main() {
         test_main_ssh_port_is_inserted_before_match_without_global_port
         test_existing_ssh_port_rewrite_uses_default_no_confirmation
         test_active_ufw_and_firewalld_unrecognized_rules_warn
+        test_ufw_status_locale_and_query_errors
         test_unrecognized_local_firewall_rule_still_requires_exact_yes
         test_selinux_ssh_port_range_is_validated
         test_enabled_inactive_ssh_socket_is_detected
@@ -3956,6 +4027,7 @@ main() {
         test_dns_verification_uses_bounded_command
         test_hostname_change_does_not_create_restore_record
         test_hostname_partial_failure_reports_current_state_without_restore_claim
+        test_hostname_checks_runtime_and_managed_block
         test_signal_traps_preserve_exit_status
         test_ssh_restore_rejects_legacy_tmp_snapshot
         test_ntp_restore_accepts_complete_current_metadata

@@ -556,9 +556,43 @@ test_ip_policy_preset_inherits_and_last_deletion_keeps_preference() {
     )
 }
 
+test_pending_ssh_blocks_unrelated_node_transactions() {
+    (
+        egress_case pending-ssh
+        local snapshot="$RUNTIME_DIR/firewall-transition.test"
+        mkdir -p "$snapshot"
+        echo original > "$snapshot/firewall.nft"
+        ACTIVE_SSH_TRANSACTION_DIR="$RUNTIME_DIR/ssh"
+        ACTIVE_SSH_FIREWALL_TRANSITION=1
+        ACTIVE_FIREWALL_TRANSITION_DIR="$snapshot"
+        firewall_abort_port_transition() { fail '出站事务不能恢复 SSH 快照'; }
+        firewall_discard_port_transition() { fail '出站事务不能丢弃 SSH 快照'; }
+        if apply_egress_policy ip:prefer_ipv4 >/dev/null 2>&1; then fail 'SSH 待恢复时不应发布出站策略'; fi
+        [ ! -e "$NODE_TRANSACTION_DIR" ] && [ ! -e "$CONFIG_DIR/vpsbox-egress.json" ] ||
+            fail '应在创建节点事务前拒绝操作'
+        assert_eq "$snapshot" "$ACTIVE_FIREWALL_TRANSITION_DIR"
+        assert_eq original "$(cat "$snapshot/firewall.nft")"
+        ACTIVE_SSH_TRANSACTION_DIR=''
+        ACTIVE_SSH_FIREWALL_TRANSITION=0
+        if begin_node_transaction 2>/dev/null; then fail '未恢复的端口快照不能被新事务接管'; fi
+        ACTIVE_FIREWALL_TRANSITION_DIR=''
+        ACTIVE_SSH_TRANSACTION_DIR="$RUNTIME_DIR/ssh"
+        if begin_node_transaction 2>/dev/null; then fail 'SSH 事务未结束时不能开始节点事务'; fi
+        ACTIVE_SSH_TRANSACTION_DIR=''
+        ACTIVE_SSH_FIREWALL_TRANSITION=1
+        if begin_node_transaction 2>/dev/null; then fail 'SSH 端口切换未结束时不能开始节点事务'; fi
+        assert_eq 1 "$ACTIVE_SSH_FIREWALL_TRANSITION"
+        assert_eq '' "$ACTIVE_SSH_TRANSACTION_DIR"
+        ACTIVE_SSH_FIREWALL_TRANSITION=0
+        apply_egress_policy ip:prefer_ipv4
+    )
+}
+
 test_ip_policy_failures_and_interruption_restore_snapshot() {
     (
         egress_case ip-rollback
+        firewall_refresh_if_enabled() { echo refresh >> "$TEST_TMP/egress-firewall"; }
+        firewall_sync_target_ports() { echo sync >> "$TEST_TMP/egress-firewall"; }
         egress_add_ss
         policy_active=1 policy_enabled=1
         apply_egress_policy ip:prefer_ipv6
@@ -571,11 +605,12 @@ test_ip_policy_failures_and_interruption_restore_snapshot() {
         prepare_node_stage
         cp "$SS_CONFIG_PATH" "$NODE_TRANSACTION_STAGE/configs/10-ss.json"
         prepare_staged_egress_policy ip:prefer_ipv4
-        mark_node_transaction_mutated
+        mark_node_transaction_mutated egress
         publish_staged_egress_policy
         # shellcheck disable=SC2034 # 模拟下一进程恢复未完成事务。
         ACTIVE_NODE_BACKUP='' ACTIVE_NODE_TRANSACTION_MUTATED=0
         recover_pending_node_transaction
+        [ ! -e "$TEST_TMP/egress-firewall" ] || fail '出站策略失败及后续恢复均不得修改入站防火墙'
         assert_eq "$before" "$(sha256sum "$CONFIG_DIR/vpsbox-egress.json" "$NODE_CONFIG_DIR/30-egress-policy.json")"
         validate_egress_policy
         assert_eq 1 "$policy_active"
@@ -783,6 +818,7 @@ main() {
         test_ip_policy_modes_preserve_nodes_and_cn_state \
         test_ip_policy_only_v4_keeps_full_cn_check_before_filtering \
         test_ip_policy_preset_inherits_and_last_deletion_keeps_preference \
+        test_pending_ssh_blocks_unrelated_node_transactions \
         test_ip_policy_failures_and_interruption_restore_snapshot \
         test_ip_policy_commit_preparation_failure_rolls_back_complete_state \
         test_ip_policy_partial_rollback_recovers_in_fresh_process \
