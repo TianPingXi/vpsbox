@@ -700,6 +700,8 @@ test_install_fail2ban_residual_deep_check_warns_and_succeeds() {
             "安装流程应保留通过基础验收的新配置"
         assert_eq "198.51.100.254" "$ACTIVE_FAIL2BAN_TEST_IP" \
             "安装完成后必须保留活动测试地址供退出清理重试"
+        assert_eq "nftables" "$ACTIVE_FAIL2BAN_TEST_BACKENDS" \
+            "退出清理重试需要保留测试地址对应的封禁后端"
         assert_file_contains "$event_log" '^marked:FAIL2BAN_SSHD$' \
             "残留告警不得阻止记录已应用状态"
     )
@@ -771,7 +773,7 @@ run_interrupted_fail2ban_sync_case() {
 
     if (
         FAIL2BAN_CONFIG_DIR="$sync_dir"
-        FAIL2BAN_VPSBOX_SSHD_CONF="$sync_dir/99-vpsbox-sshd.local"
+        FAIL2BAN_VPSBOX_SSHD_CONF="$FAIL2BAN_CONFIG_DIR/99-vpsbox-sshd.local"
         fail2ban_installed() { return 0; }
         fail2ban_sshd_configuration_healthy() { return 1; }
         ensure_fail2ban_nftables_dependency() { return 0; }
