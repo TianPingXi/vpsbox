@@ -137,7 +137,7 @@ function Get-LocalUpstream {
     if ($LASTEXITCODE -ne 0 -or $refLines.Count -ne 1 -or
         [string]::IsNullOrWhiteSpace([string]$refLines[0])) {
         throw (
-            '当前分支未配置本地 upstream，无法核对已提交内容的发布版本。' +
+            '当前分支未配置本地 upstream，无法确定发布版本。' +
             '请先配置 upstream，或仅使用 -Review 进行只读审查。'
         )
     }
@@ -186,13 +186,16 @@ function Get-VersionFromGitCommit {
     return Get-VersionFromText -Text ($versionLines -join "`n")
 }
 
-function Assert-CommittedReleaseVersion {
+function Get-ReleaseTargetVersion {
     param(
         [Parameter(Mandatory)][long]$Ahead,
         [Parameter(Mandatory)][long]$Behind,
+        [Parameter(Mandatory)][bool]$HasChanges,
+        [Parameter(Mandatory)][string]$HeadVersion,
         [Parameter(Mandatory)][string]$CurrentVersion,
         [Parameter(Mandatory)][string]$UpstreamVersion,
-        [Parameter(Mandatory)][string]$UpstreamRef
+        [Parameter(Mandatory)][string]$UpstreamRef,
+        [switch]$AllowBump
     )
 
     if ($Ahead -lt 0 -or $Behind -lt 0) {
@@ -202,63 +205,92 @@ function Assert-CommittedReleaseVersion {
         if ($Ahead -gt 0) {
             throw (
                 "当前 HEAD 与本地 upstream $UpstreamRef 已分叉" +
-                "（ahead $Ahead / behind $Behind），已拒绝正式发布检查。"
+                "（ahead $Ahead / behind $Behind），请先处理分叉再发布。"
             )
         }
         throw (
             "当前 HEAD 落后于本地 upstream $UpstreamRef $Behind 个提交，" +
-            '已拒绝正式发布检查。'
+            '请先同步分支再发布。'
         )
     }
-    if ($Ahead -eq 0) {
-        return
+    # 一次发布只相对本地 upstream 前进一版。重试时 HEAD 可能已经是发布提交。
+    $target = Get-NextPatchVersion -Version $UpstreamVersion
+    if ($Ahead -eq 0 -and -not $HasChanges) {
+        $target = $UpstreamVersion
     }
+    if ($HeadVersion -cnotin $UpstreamVersion, $target) {
+        throw "HEAD 版本 $HeadVersion 与 $UpstreamRef 的 $UpstreamVersion 不匹配，允许的发布版本为 $target。"
+    }
+    if ($CurrentVersion -ceq $target) {
+        return $target
+    }
+    if ($CurrentVersion -ceq $UpstreamVersion -and $HeadVersion -ceq $UpstreamVersion) {
+        if ($AllowBump) { return $target }
+        throw "待发布改动需要从 $UpstreamVersion 升至 $target，请运行 .\tools\release.ps1 -Bump。"
+    }
+    throw "工作区版本 $CurrentVersion 不符合发布要求。$UpstreamRef 为 $UpstreamVersion，本次发布应为 $target。"
+}
 
-    $expectedVersion = Get-NextPatchVersion -Version $UpstreamVersion
-    if ($CurrentVersion -cne $expectedVersion) {
-        throw (
-            "检测到相对本地 upstream $UpstreamRef 有 $Ahead 个未推送提交，" +
-            "版本必须由 $UpstreamVersion 增加至 $expectedVersion，" +
-            "当前为 $CurrentVersion。请运行：.\tools\release.ps1 -Bump"
-        )
+function Test-ReleaseVersionGate {
+    if ((Get-NextPatchVersion -Version 'v1.2.99') -cne 'v1.3.0') {
+        throw '发布版本门禁自测失败，补丁版本 99 进位错误。'
+    }
+    $base = 'v1.2.3'
+    $next = 'v1.2.4'
+    $skip = 'v1.2.5'
+    # 场景、领先、落后、有改动、HEAD、工作区、正式检查目标、升版目标。$null 表示拒绝。
+    $cases = @(
+        @('无待发布改动', 0, 0, $false, $base, $base, $base, $base)
+        @('仅工作区改动', 0, 0, $true,  $base, $base, $null, $next)
+        @('普通提交',     1, 0, $false, $base, $base, $null, $next)
+        @('升版未提交',   1, 0, $true,  $base, $next, $next, $next)
+        @('发布后重试',   2, 0, $false, $next, $next, $next, $next)
+        @('工作区跳版',   2, 0, $true,  $next, $skip, $null, $null)
+        @('已提交跳版',   2, 0, $false, $skip, $skip, $null, $null)
+        @('回退已升版本', 2, 0, $true,  $next, $base, $null, $null)
+        @('分支落后',     0, 1, $false, $base, $base, $null, $null)
+        @('落后且有改动', 0, 1, $true,  $base, $next, $null, $null)
+        @('分叉且有改动', 1, 1, $true,  $base, $next, $null, $null)
+    )
+    foreach ($case in $cases) {
+        $name, $ahead, $behind, $dirty, $head, $current, $checkTarget, $bumpTarget = $case
+        foreach ($allowBump in $false, $true) {
+            $expected = if ($allowBump) { $bumpTarget } else { $checkTarget }
+            try {
+                $actual = Get-ReleaseTargetVersion -Ahead $ahead -Behind $behind -HasChanges $dirty `
+                    -HeadVersion $head -CurrentVersion $current -UpstreamVersion $base `
+                    -UpstreamRef 'origin/main' -AllowBump:$allowBump
+            }
+            catch {
+                if ($null -eq $expected) { continue }
+                throw "发布版本门禁自测失败（$name，升版=$allowBump）：$_"
+            }
+            if ($null -eq $expected -or $actual -cne $expected) {
+                throw "发布版本门禁自测失败（$name，升版=$allowBump），意外得到 $actual。"
+            }
+        }
     }
 }
 
-function Test-CommittedReleaseVersionGate {
-    Assert-CommittedReleaseVersion `
-        -Ahead 0 -Behind 0 `
-        -CurrentVersion 'v1.2.3' -UpstreamVersion 'v1.2.3' `
-        -UpstreamRef 'origin/main'
-    Assert-CommittedReleaseVersion `
-        -Ahead 1 -Behind 0 `
-        -CurrentVersion 'v1.2.4' -UpstreamVersion 'v1.2.3' `
-        -UpstreamRef 'origin/main'
-
-    $rejectedCases = @(
-        @{ Name = '同版本的新提交'; Ahead = 1; Behind = 0; Version = 'v1.2.3' }
-        @{ Name = '跳过补丁版本'; Ahead = 1; Behind = 0; Version = 'v1.2.5' }
-        @{ Name = '落后 upstream'; Ahead = 0; Behind = 1; Version = 'v1.2.3' }
+function Assert-ReleaseStaging {
+    param(
+        [bool]$HasStaged,
+        [bool]$HasUnstaged,
+        [switch]$Review,
+        [switch]$Bump
     )
-    foreach ($case in $rejectedCases) {
-        $accepted = $false
-        try {
-            Assert-CommittedReleaseVersion `
-                -Ahead $case.Ahead -Behind $case.Behind `
-                -CurrentVersion $case.Version -UpstreamVersion 'v1.2.3' `
-                -UpstreamRef 'origin/main'
-            $accepted = $true
-        }
-        catch {
-            $accepted = $false
-        }
-        if ($accepted) {
-            throw "发布版本门禁自测失败：错误接受了$($case.Name)。"
-        }
+
+    if ($Review -or -not $HasUnstaged) { return }
+    if (-not $Bump) {
+        throw '最终检查发现未暂存改动。请先核对并暂存待发布改动，或使用 -Review 进行只读审查。'
+    }
+    if ($HasStaged) {
+        throw '检测到已暂存和未暂存改动同时存在。请先统一暂存全部改动，或取消暂存后重试。'
     }
 }
 
 function Assert-RepositoryState {
-    param([switch]$AllowMixedChanges)
+    param([switch]$Review, [switch]$Bump)
 
     [array]$stagedPaths = @(Invoke-GitLines `
             -Description '已暂存文件列表' `
@@ -266,13 +298,8 @@ function Assert-RepositoryState {
     [array]$unstagedPaths = @(Invoke-GitLines `
             -Description '未暂存文件列表' `
             -Arguments @('diff', '--name-only', '--diff-filter=ACDMRTUXB'))
-    if (-not $AllowMixedChanges -and
-        $stagedPaths.Count -gt 0 -and $unstagedPaths.Count -gt 0) {
-        throw (
-            '检测到已暂存和未暂存改动同时存在。' +
-            '请先统一暂存全部改动，或取消暂存后重试。'
-        )
-    }
+    Assert-ReleaseStaging -HasStaged ($stagedPaths.Count -gt 0) `
+        -HasUnstaged ($unstagedPaths.Count -gt 0) -Review:$Review -Bump:$Bump
 
     [array]$conflicts = @(
         @(Invoke-GitLines `
@@ -307,6 +334,71 @@ function Assert-RepositoryState {
     }
 }
 
+function Restore-VersionContent {
+    param(
+        [Parameter(Mandatory)][IO.Stream]$Stream,
+        [Parameter(Mandatory)][byte[]]$Before,
+        [Parameter(Mandatory)][byte[]]$Updated
+    )
+
+    # 文件可能已由编辑器重新保存。只撤销本次升版写入的内容。
+    $reader = [IO.BinaryReader]::new($Stream, [Text.Encoding]::UTF8, $true)
+    try {
+        $current = [Convert]::ToBase64String($reader.ReadBytes($Stream.Length))
+    }
+    finally {
+        $reader.Dispose()
+    }
+    if ($current -ceq [Convert]::ToBase64String($Before)) { return }
+    if ($current -cne [Convert]::ToBase64String($Updated)) {
+        throw '文件内容已变化，已保留现有内容。'
+    }
+    $Stream.Position = 0
+    $Stream.Write($Before, 0, $Before.Length)
+    $Stream.SetLength($Before.Length)
+}
+
+function Test-ReleaseSafeguards {
+    Assert-ReleaseStaging -HasStaged $true -HasUnstaged $false
+    Assert-ReleaseStaging -HasStaged $false -HasUnstaged $true -Bump
+    Assert-ReleaseStaging -HasStaged $true -HasUnstaged $true -Review
+    foreach ($staged in $false, $true) {
+        try {
+            Assert-ReleaseStaging -HasStaged $staged -HasUnstaged $true
+        }
+        catch {
+            if ($_.Exception.Message -like '最终检查发现未暂存改动*') { continue }
+            throw
+        }
+        throw '最终检查误接受了未暂存改动。'
+    }
+
+    # 只用内存模拟版本文件，审查模式不写入磁盘。
+    $before = [Text.Encoding]::UTF8.GetBytes('v1.0.9')
+    $updated = [Text.Encoding]::UTF8.GetBytes('v1.0.10')
+    foreach ($content in 'v1.0.9', 'v1.0.10', 'v1.0.10 edited') {
+        $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($content))
+        try {
+            $edited = $content -eq 'v1.0.10 edited'
+            $refused = $false
+            try {
+                Restore-VersionContent -Stream $stream -Before $before -Updated $updated
+            }
+            catch {
+                if ($_.Exception.Message -notlike '文件内容已变化*') { throw }
+                $refused = $true
+            }
+            $expected = if ($edited) { $content } else { 'v1.0.9' }
+            if ($refused -ne $edited -or [Text.Encoding]::UTF8.GetString($stream.ToArray()) -cne $expected) {
+                throw "版本文件回滚自测失败：$content"
+            }
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+}
+
 function Get-GitBashPath {
     $gitCommand = Get-Command git
     $candidates = @(
@@ -326,15 +418,18 @@ function Invoke-ReleaseChecks {
     param(
         [Parameter(Mandatory)][string]$GitBash,
         [Parameter(Mandatory)][string]$BashRepoRoot,
-        [Parameter(Mandatory)][string[]]$ShellScripts,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ShellScripts,
         [Parameter(Mandatory)][string]$SensitivePattern
     )
 
-    Write-Info '运行发布版本门禁自测'
-    Test-CommittedReleaseVersionGate
+    Write-Info '运行发布版本、暂存与回滚自测'
+    Test-ReleaseVersionGate
+    Test-ReleaseSafeguards
 
-    Invoke-Native -Name '运行 ShellCheck warning 级检查' -Command {
-        & shellcheck --severity=warning @ShellScripts
+    if ($ShellScripts.Count -gt 0) {
+        Invoke-Native -Name '运行 ShellCheck warning 级检查' -Command {
+            & shellcheck --severity=warning @ShellScripts
+        }
     }
 
     $quotedBashRoot = "'" + $BashRepoRoot.Replace("'", "'\''") + "'"
@@ -397,7 +492,7 @@ try {
         throw "$selfRelativePath 必须是当前仓库正常跟踪的文件。"
     }
 
-    Assert-RepositoryState -AllowMixedChanges:$Review
+    Assert-RepositoryState -Review:$Review -Bump:$Bump
     [array]$workingTreeChanges = @(Invoke-GitLines `
             -Description '工作区状态' `
             -Arguments @('status', '--porcelain=v1', '--untracked-files=all'))
@@ -415,38 +510,37 @@ try {
     }
 
     $headVersion = Get-HeadVersion
-    $expectedVersion = Get-NextPatchVersion -Version $headVersion
-    if ($Bump -or $Review) {
+    $hasChanges = $workingTreeChanges.Count -gt 0
+    if ($Review) {
+        $expectedVersion = Get-NextPatchVersion -Version $headVersion
         if ($currentVersion -notin $headVersion, $expectedVersion) {
             throw "当前版本 $currentVersion 既不等于 HEAD 的 $headVersion，也不是下一版本 $expectedVersion。"
-        }
-    }
-    elseif ($workingTreeChanges.Count -gt 0) {
-        if ($currentVersion -cne $expectedVersion) {
-            throw (
-                "检测到待发布改动，版本必须由 $headVersion 增加至 $expectedVersion。" +
-                '请运行：.\tools\release.ps1 -Bump'
-            )
         }
     }
     else {
         $upstream = Get-LocalUpstream
         $aheadBehind = Get-GitAheadBehind -UpstreamCommit $upstream.Commit
         $upstreamVersion = Get-VersionFromGitCommit -Commit $upstream.Commit
-        Assert-CommittedReleaseVersion `
+        $expectedVersion = Get-ReleaseTargetVersion `
             -Ahead $aheadBehind.Ahead `
             -Behind $aheadBehind.Behind `
+            -HasChanges $hasChanges `
+            -HeadVersion $headVersion `
             -CurrentVersion $currentVersion `
             -UpstreamVersion $upstreamVersion `
-            -UpstreamRef $upstream.Ref
+            -UpstreamRef $upstream.Ref `
+            -AllowBump:$Bump
     }
+    $needsBump = $Bump -and $currentVersion -cne $expectedVersion
 
     $gitBash = Get-GitBashPath
     $bashRepoRoot = $repoRoot.Replace('\', '/')
-    [string[]]$shellScripts = @($scriptPath) +
-        @(Get-ChildItem -LiteralPath $testsPath -Filter '*.sh' -File |
-            Sort-Object FullName |
-            ForEach-Object FullName)
+    # 实际改号时只对改号后的主脚本运行 ShellCheck，失败仍走版本文件回滚。
+    [string[]]$shellScripts = @(
+        if (-not $needsBump) { $scriptPath }
+        Get-ChildItem -LiteralPath $testsPath -Filter '*.sh' -File |
+            Sort-Object FullName | ForEach-Object FullName
+    )
     Invoke-ReleaseChecks `
         -GitBash $gitBash `
         -BashRepoRoot $bashRepoRoot `
@@ -469,8 +563,7 @@ try {
         throw '静态检查期间版本文件发生变化，请重试。'
     }
 
-    $versionChanged = $false
-    if ($Bump -and $currentVersion -ceq $headVersion) {
+    if ($needsBump) {
         $updatedScriptText = [regex]::Replace(
             $scriptText,
             '(?m)^VPSBOX_VERSION="[^\"]+"\r?$',
@@ -481,12 +574,16 @@ try {
             -Version $expectedVersion
         [byte[]]$updatedScriptBytes = $encoding.GetBytes($updatedScriptText)
         [byte[]]$updatedReadmeBytes = $encoding.GetBytes($updatedReadmeText)
-        $writeAttempted = $false
-
+        $versionFiles = @(
+            @{ Path = $scriptPath; Before = $scriptBytesBeforeChecks; Updated = $updatedScriptBytes }
+            @{ Path = $readmePath; Before = $readmeBytesBeforeChecks; Updated = $updatedReadmeBytes }
+        )
+        $attempted = @()
         try {
-            $writeAttempted = $true
-            [IO.File]::WriteAllBytes($scriptPath, $updatedScriptBytes)
-            [IO.File]::WriteAllBytes($readmePath, $updatedReadmeBytes)
+            foreach ($file in $versionFiles) {
+                $attempted += $file
+                [IO.File]::WriteAllBytes($file.Path, $file.Updated)
+            }
 
             $currentVersion = Get-VersionFromText -Text (
                 $encoding.GetString([IO.File]::ReadAllBytes($scriptPath))
@@ -520,45 +617,53 @@ try {
                     [Convert]::ToBase64String($updatedReadmeBytes)) {
                 throw '改号后的版本文件在复验期间发生变化。'
             }
-            $versionChanged = $true
         }
         catch {
             $bumpError = $_
-            if ($writeAttempted) {
-                [System.Collections.Generic.List[string]]$restoreErrors = @()
+            $restoreErrors = @()
+            foreach ($file in $attempted) {
                 try {
-                    [IO.File]::WriteAllBytes($scriptPath, $scriptBytesBeforeChecks)
+                    # 在同一个独占句柄内完成比对和恢复，避免检查后覆盖其他进程的写入。
+                    $stream = [IO.File]::Open($file.Path, 'Open', 'ReadWrite', 'None')
+                    try {
+                        Restore-VersionContent -Stream $stream -Before $file.Before -Updated $file.Updated
+                    }
+                    finally {
+                        $stream.Dispose()
+                    }
                 }
                 catch {
-                    $restoreErrors.Add("vpsbox.sh：$($_.Exception.Message)")
+                    $restoreErrors += "$([IO.Path]::GetFileName($file.Path))：$($_.Exception.Message)"
                 }
-                try {
-                    [IO.File]::WriteAllBytes($readmePath, $readmeBytesBeforeChecks)
-                }
-                catch {
-                    $restoreErrors.Add("README.md：$($_.Exception.Message)")
-                }
-                if ($restoreErrors.Count -gt 0) {
-                    throw (
-                        "改号失败，且无法完整恢复版本文件：$($restoreErrors -join '；')" +
-                        "；原错误：$($bumpError.Exception.Message)"
-                    )
-                }
-                Write-Info "改号或复验失败，已恢复 vpsbox.sh 与 README.md：$headVersion"
             }
+            if ($restoreErrors.Count -gt 0) {
+                throw (
+                    "版本文件未完整恢复：$($restoreErrors -join '；')" +
+                    "请手动核对 vpsbox.sh 和 README.md 的版本再重试。原错误：$($bumpError.Exception.Message)"
+                )
+            }
+            Write-Info "改号或复验失败，已恢复 vpsbox.sh 与 README.md：$headVersion"
             throw $bumpError
         }
     }
 
     if ($Bump) {
-        if ($versionChanged) {
+        if ($needsBump) {
             Write-Info "版本已同步更新：$headVersion -> $currentVersion"
         }
-        else {
-            Write-Info "版本已经是相对 HEAD 的下一补丁版本：$currentVersion"
+        elseif (-not $hasChanges -and $aheadBehind.Ahead -eq 0) {
+            Write-Info "HEAD 与本地 upstream $($upstream.Ref) 一致，没有待发布改动，未升版。"
         }
-        Write-Info "预检和改号后复验全部通过，当前版本：$currentVersion"
-        Write-Info '请统一暂存所有改动后，再运行 .\tools\release.ps1 做最终检查。'
+        elseif ($currentVersion -ceq $headVersion) {
+            Write-Info "HEAD 已包含待发布版本 $currentVersion，未重复升版。"
+        }
+        else {
+            Write-Info "工作区已是待发布版本 $currentVersion，未重复升版。"
+        }
+        Write-Info "升版检查通过，当前版本：$currentVersion"
+        if ($needsBump -or $hasChanges) {
+            Write-Info '请统一暂存所有待发布改动后，再运行 .\tools\release.ps1 做最终检查。'
+        }
     }
     elseif ($Review) {
         Write-Info "开发审查静态检查全部通过，当前版本：$currentVersion"
@@ -567,7 +672,7 @@ try {
     else {
         Write-Info "发布前静态检查全部通过，当前版本：$currentVersion"
     }
-    Write-Info '完整回归测试需在 Linux/WSL 中单独运行：bash tests/run.sh'
+    Write-Info '严格发布验收需在 Linux/WSL 中单独运行：VPSBOX_TEST_STRICT=1 bash tests/run.sh'
     Write-Info '本脚本没有执行提交或推送。'
 }
 finally {

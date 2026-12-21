@@ -176,11 +176,212 @@ test_egress_missing_rules_can_be_disabled_offline() {
         local rule
         rule="$(jq -r '.route.rule_set[0].path' "$NODE_CONFIG_DIR/30-egress-policy.json")"
         rm -- "$rule"
-        if require_valid_node_state_if_present >/dev/null 2>&1; then fail '缺失规则不能静默放行'; fi
+        if require_valid_node_state_if_present > "$CONFIG_DIR/error" 2>&1; then fail '缺失规则不能静默放行'; fi
+        assert_file_contains "$CONFIG_DIR/error" '关闭.*限制'
         policy_download_fail=1
         apply_egress_policy off
         require_valid_node_state_if_present
         [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ]
+    )
+}
+
+test_egress_invalid_live_rules_block_reuse() {
+    (
+        egress_case invalid-live-rules
+        egress_add_vless
+        apply_egress_policy on
+        policy_active=1 policy_download_fail=1
+        local fragment="$NODE_CONFIG_DIR/30-egress-policy.json" output="$CONFIG_DIR/error"
+        local rule before damage action
+        rule="$(jq -r '.route.rule_set[0].path' "$fragment")"
+        before="$(sha256sum "$CONFIG_DIR/vpsbox-egress.json" "$fragment")"
+        for damage in corrupt missing; do
+            if [ "$damage" = corrupt ]; then printf 'damaged\n' > "$rule"; else rm -- "$rule"; fi
+            for action in on ip:default ip:prefer_ipv6; do
+                if apply_egress_policy "$action" > "$output" 2>&1; then fail "$action 不得复用异常规则"; fi
+                assert_file_contains "$output" 'CN 规则缺失或损坏.*更新'
+                assert_file_not_contains "$output" '备份未通过|root:root|无需更改'
+                assert_eq "$before" "$(sha256sum "$CONFIG_DIR/vpsbox-egress.json" "$fragment")"
+                assert_eq 1 "$policy_active"
+                assert_eq 0 "$policy_restarts"
+                [ ! -e "$NODE_TRANSACTION_DIR" ]
+            done
+        done
+        apply_egress_policy off
+        if apply_egress_policy on > "$output" 2>&1; then fail '重新开启不得忽略缺失的缓存'; fi
+        assert_file_contains "$output" '缺失或损坏.*更新'
+        assert_file_not_contains "$output" '关闭.*限制'
+        policy_download_fail=0
+        apply_egress_policy update
+        apply_egress_policy on
+        validate_egress_policy
+    )
+}
+
+test_egress_rule_permissions_are_not_content_damage() {
+    (
+        egress_case rule-permissions
+        egress_add_ss
+        apply_egress_policy on
+        policy_active=1
+        local rule mode output="$CONFIG_DIR/error"
+        rule="$(jq -r '.route.rule_set[0].path' "$NODE_CONFIG_DIR/30-egress-policy.json")"
+        for mode in 0640 0644; do
+            chmod "$mode" "$rule"
+            if require_valid_node_state_if_present > "$output" 2>&1; then fail '运行校验应拒绝宽松权限'; fi
+            assert_file_contains "$output" 'root:root.*0400.*0600'
+            assert_file_not_contains "$output" '关闭.*限制|缺失或损坏'
+            if egress_policy_summary > "$output"; then fail '状态摘要必须报告权限异常'; fi
+            assert_file_contains "$output" 'root:root.*0400.*0600'
+            if apply_egress_policy on > "$output" 2>&1; then fail '重复开启不能忽略权限错误'; fi
+            assert_file_contains "$output" 'root:root.*0400.*0600'
+            if apply_egress_policy ip:prefer_ipv6 > "$output" 2>&1; then fail '切换 IP 策略不能忽略运行规则权限'; fi
+            assert_file_contains "$output" 'root:root.*0400.*0600'
+            assert_file_not_contains "$output" '备份未通过|关闭.*限制|缺失或损坏'
+            [ ! -e "$NODE_TRANSACTION_DIR" ]
+        done
+        for mode in 0400 0600; do
+            chmod "$mode" "$rule"
+            require_valid_node_state_if_present
+        done
+        assert_eq 0 "$policy_restarts"
+        assert_eq true "$(read_egress_policy_state | jq -r .enabled)"
+        # 兼容旧备份权限：仍可主动离线关闭，重新启用时必须满足运行权限。
+        chmod 0644 "$rule"
+        policy_download_fail=1
+        apply_egress_policy off
+        apply_egress_policy ip:prefer_ipv6
+        assert_eq IPV6优先 "$(ip_outbound_policy_summary)"
+        if apply_egress_policy on > "$output" 2>&1; then fail '重新开启必须校验缓存权限'; fi
+        assert_file_contains "$output" 'root:root.*0400.*0600'
+        chmod 0600 "$rule"
+        apply_egress_policy on
+        validate_egress_policy
+    )
+}
+
+test_egress_first_node_checks_preset_rule_permissions() {
+    (
+        egress_case preset-permissions
+        apply_egress_policy on
+        apply_egress_policy update
+        local rule mode output="$CONFIG_DIR/error"
+        rule="$(egress_policy_rule_path "$(read_egress_policy_state | jq -r .sha256)")"
+        policy_download_fail=1
+        for mode in 0640 0644 0400 0600; do
+            chmod "$mode" "$rule"
+            begin_node_transaction
+            prepare_node_stage
+            egress_add_ss "$NODE_TRANSACTION_STAGE/configs/10-ss.json" "$NODE_TRANSACTION_STAGE/states/vpsbox-ss.env"
+            if [[ "$mode" == 064* ]]; then
+                if validate_staged_node ss > "$output" 2>&1; then fail '首个节点不能继承权限宽松的规则'; fi
+                assert_file_contains "$output" 'root:root.*0400.*0600'
+                assert_file_not_contains "$output" '关闭.*限制|缺失或损坏'
+            else
+                validate_staged_node ss
+            fi
+            cancel_unmodified_node_transaction
+        done
+        assert_eq 0 "$policy_restarts"
+    )
+}
+
+test_egress_corrupt_live_rule_conflict_preserves_service() {
+    local running
+    for running in 1 0; do
+        (
+            egress_case "conflict-$running"
+            egress_add_ss
+            apply_egress_policy on
+            policy_active="$running"
+            local fragment="$NODE_CONFIG_DIR/30-egress-policy.json" rule before stops=0
+            rule="$(jq -r '.route.rule_set[0].path' "$fragment")"
+            printf 'damaged\n' > "$rule"
+            before="$(sha256sum "$CONFIG_DIR/vpsbox-egress.json" "$fragment" "$rule")"
+            service_stop() { stops=$((stops + 1)); policy_active=0; }
+            if apply_egress_policy update > "$CONFIG_DIR/error" 2>&1; then fail '不得覆盖已引用的损坏规则'; fi
+            assert_eq 0 "$stops" '预检冲突不能停服或进入完整回滚'
+            assert_eq 0 "$policy_restarts"
+            assert_eq "$running" "$policy_active"
+            assert_eq "$before" "$(sha256sum "$CONFIG_DIR/vpsbox-egress.json" "$fragment" "$rule")"
+            assert_file_contains "$CONFIG_DIR/error" '先关闭.*限制.*更新'
+            [ ! -e "$NODE_TRANSACTION_DIR" ] && [ -z "$ACTIVE_NODE_BACKUP" ] || fail '冲突不能留下事务'
+            if [ "$running" = 1 ]; then
+                apply_egress_policy off
+                apply_egress_policy update
+                apply_egress_policy on
+                assert_eq 2 "$policy_restarts"
+            else
+                policy_rule='{"version":1,"rules":[{"ip_cidr":["1.0.2.0/24","240e::/16"]}]}'
+                apply_egress_policy update
+                [ "$(jq -r '.route.rule_set[0].path' "$fragment")" != "$rule" ]
+                assert_eq damaged "$(cat "$rule")"
+                assert_eq 0 "$policy_restarts"
+            fi
+            validate_egress_policy
+            assert_eq "$running" "$policy_active"
+        )
+    done
+}
+
+test_egress_broken_policy_does_not_suggest_disable() {
+    (
+        egress_case broken-policy
+        egress_add_ss
+        apply_egress_policy on
+        local fragment="$NODE_CONFIG_DIR/30-egress-policy.json" state="$CONFIG_DIR/vpsbox-egress.json"
+        local output="$CONFIG_DIR/error" before
+        before="$(sha256sum "$state")"
+        mv "$fragment" "$CONFIG_DIR/original"
+        if apply_egress_policy off > "$output" 2>&1; then fail '不得忽略缺失的共享配置'; fi
+        assert_file_contains "$output" '30-egress-policy.json'
+        assert_file_not_contains "$output" '关闭.*限制'
+        [ ! -e "$fragment" ]
+        printf '{}\n' > "$fragment"
+        if apply_egress_policy update > "$output" 2>&1; then fail '不得覆盖异常共享配置'; fi
+        assert_file_not_contains "$output" '关闭.*限制'
+        assert_eq '{}' "$(cat "$fragment")"
+        assert_eq "$before" "$(sha256sum "$state")"
+        mv "$CONFIG_DIR/original" "$fragment"
+        printf 'broken\n' > "$state"
+        if apply_egress_policy off > "$output" 2>&1; then fail '不得覆盖损坏的状态'; fi
+        assert_file_contains "$output" 'vpsbox-egress.json'
+        assert_file_not_contains "$output" '关闭.*限制'
+        assert_eq broken "$(cat "$state")"
+        [ ! -e "$NODE_TRANSACTION_DIR" ]
+    )
+}
+
+test_egress_preset_cache_health_and_repair() {
+    (
+        egress_case preset-cache
+        local rule output="$CONFIG_DIR/output" damage
+        apply_egress_policy on
+        assert_eq 已开启 "$(egress_policy_status_label)"
+        apply_egress_policy update
+        rule="$(egress_policy_rule_path "$(read_egress_policy_state | jq -r .sha256)")"
+        for damage in missing corrupt; do
+            if [ "$damage" = missing ]; then rm -- "$rule"; else printf 'damaged\n' > "$rule"; fi
+            if egress_policy_summary > "$output"; then fail '有摘要的预设应检查本地规则'; fi
+            assert_file_contains "$output" '异常.*更新'
+            assert_eq 异常 "$(egress_policy_status_label || true)"
+            if apply_egress_policy on > "$output" 2>&1; then fail '重复开启不得忽略缓存异常'; fi
+            assert_file_contains "$output" '更新'
+            assert_file_not_contains "$output" '无需更改'
+            [ ! -e "$NODE_TRANSACTION_DIR" ]
+            apply_egress_policy update
+            [[ "$(egress_policy_summary)" == *待创建* ]]
+        done
+        rm -- "$rule"
+        apply_egress_policy off
+        assert_eq 已关闭 "$(egress_policy_status_label)"
+        if apply_egress_policy on >/dev/null 2>&1; then fail '重新开启不能忽略缺失的 v2 缓存'; fi
+        # 兼容已关闭的 v1 预设，重新开启时原 IP 缓存会被弃用。
+        read_egress_policy_state | jq -c '.version=1 | del(.ip_strategy)' > "$CONFIG_DIR/legacy"
+        cat "$CONFIG_DIR/legacy" > "$CONFIG_DIR/vpsbox-egress.json"
+        apply_egress_policy on
+        read_egress_policy_state | jq -e '.enabled and .version == 2 and .sha256 == ""' >/dev/null
+        [ ! -e "$NODE_CONFIG_DIR" ]
     )
 }
 
@@ -328,6 +529,12 @@ test_egress_unsafe_paths_and_corrupt_rules_are_rejected() {
         rm -- "$rule"
         apply_egress_policy update
         validate_egress_policy
+        mv "$rule" "$CONFIG_DIR/saved"
+        ln -s "$CONFIG_DIR/saved" "$rule"
+        if apply_egress_policy off > "$CONFIG_DIR/error" 2>&1; then fail '不得备份符号链接规则'; fi
+        assert_file_contains "$CONFIG_DIR/error" '路径或权限不安全'
+        assert_file_not_contains "$CONFIG_DIR/error" '关闭.*限制'
+        [ -L "$rule" ] && [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '路径异常时应保留现场并清理事务'
     )
 }
 
@@ -803,6 +1010,12 @@ main() {
         test_egress_rejects_old_kernel_custom_routes_and_bad_download \
         test_egress_failed_reload_rolls_back_policy_and_rules \
         test_egress_missing_rules_can_be_disabled_offline \
+        test_egress_invalid_live_rules_block_reuse \
+        test_egress_rule_permissions_are_not_content_damage \
+        test_egress_first_node_checks_preset_rule_permissions \
+        test_egress_corrupt_live_rule_conflict_preserves_service \
+        test_egress_broken_policy_does_not_suggest_disable \
+        test_egress_preset_cache_health_and_repair \
         test_egress_backup_uses_snapshot_rules_and_recovers_after_interruption \
         test_egress_deleting_nodes_refreshes_tags_and_retains_preference \
         test_offline_deletion_reuses_valid_egress_policy \

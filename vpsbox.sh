@@ -3456,7 +3456,17 @@ require_valid_node_state_if_present() {
         fi
     done
     validate_egress_policy "$NODE_CONFIG_DIR" "$CONFIG_DIR/vpsbox-egress.json" "" "${1:-full}" || {
-        err "回国限制的状态、配置或规则不一致；请检查或从节点菜单关闭限制。"
+        # 关闭也要求状态和共享配置一致，只有规则内容异常时才能建议离线关闭。
+        if ! read_egress_policy_state >/dev/null; then
+            err "出站策略状态无效或权限不安全，请检查或恢复 $CONFIG_DIR/vpsbox-egress.json。"
+        elif [ "${1:-full}" = structural ] ||
+            ! validate_egress_policy "$NODE_CONFIG_DIR" "$CONFIG_DIR/vpsbox-egress.json" "" structural; then
+            err "出站策略状态与共享配置不一致，请核对 $CONFIG_DIR/vpsbox-egress.json 和 $NODE_CONFIG_DIR/30-egress-policy.json。"
+        elif ! egress_rule_path_safe "$(jq -er '.route.rule_set[0].path' "$NODE_CONFIG_DIR/30-egress-policy.json")"; then
+            err "$(egress_rule_permission_hint)"
+        else
+            err "CN 规则缺失或损坏，可先关闭回国流量限制，再更新规则并重新开启。"
+        fi
         return 1
     }
 }
@@ -4101,6 +4111,57 @@ validate_egress_rule_digest() {
     [ "$(sha256sum "$file" | awk '{print $1}')" = "$digest" ]
 }
 
+# 缺失交给内容校验处理。兼容离线关闭时的旧备份权限，诊断和启用仍按运行权限检查。
+egress_rule_path_safe() {
+    local path="$1"
+    [ -n "$path" ] || return 1
+    if [ -e "$CONFIG_DIR/rule-set" ] || [ -L "$CONFIG_DIR/rule-set" ]; then
+        node_dir_is_secure "$CONFIG_DIR/rule-set" || return 1
+    fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then return 0; fi
+    if [ "${2:-}" = backup ]; then node_backup_file_is_safe "$path"; else node_file_is_secure "$path"; fi
+}
+
+egress_rule_permission_hint() {
+    printf 'CN 规则路径或权限不安全，请检查 %s/rule-set。目录和规则文件须归 root:root 所有，目录权限为 0700，文件权限为 0400 或 0600。' "$CONFIG_DIR"
+}
+
+# 兼容首次预设和旧版无规则预设。尚无摘要时允许等到创建节点或开启限制时再下载。
+egress_rule_cache_valid() {
+    local digest="$1" rule
+    [ -n "$digest" ] || return 0
+    rule="$(egress_policy_rule_path "$digest")" || return 1
+    node_dir_is_secure "$CONFIG_DIR/rule-set" && validate_egress_rule_digest "$rule" "$digest"
+}
+
+# 下载完成后先判断能否发布，避免尚未改动文件就因回滚停服。发布时再次核对现场。
+egress_rule_publish_action() {
+    local target="$1" digest="$2" fragment="$NODE_CONFIG_DIR/30-egress-policy.json" referenced
+    if [ -e "$CONFIG_DIR/rule-set" ] || [ -L "$CONFIG_DIR/rule-set" ]; then
+        node_dir_is_secure "$CONFIG_DIR/rule-set" || { err "CN 规则目录路径或权限不安全。"; return 1; }
+    fi
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        printf 'write\n'
+    elif validate_egress_rule_digest "$target" "$digest"; then
+        printf 'reuse\n'
+    else
+        node_file_is_secure "$target" || { err "$(egress_rule_permission_hint)"; return 1; }
+        # 不覆盖正在引用的文件，避免内核在事务提交前自动重载。无法确认引用时也拒绝写入。
+        if [ -e "$fragment" ] || [ -L "$fragment" ]; then
+            if ! node_file_is_secure "$fragment" ||
+                ! referenced="$(jq -r --arg path "$target" 'any(.route.rule_set[]?; .path == $path)' "$fragment")"; then
+                err "无法确认 CN 规则引用，请检查 $fragment。"
+                return 1
+            fi
+            if [ "$referenced" != false ]; then
+                err "当前使用的 CN 规则文件已损坏，请先关闭回国流量限制，再更新规则并重新开启。"
+                return 1
+            fi
+        fi
+        printf 'write\n'
+    fi
+}
+
 decode_egress_rule_content() {
     local file="$1" decoded="$2" kind="${3:-ip}"
     case "$kind" in ip|domain|combined) ;; *) return 2 ;; esac
@@ -4262,7 +4323,12 @@ prepare_staged_egress_policy() {
         if [ -n "$digest" ] && [ "$action" != update ]; then
             rule="$(egress_policy_rule_path "$digest")" || return 1
             node_dir_is_secure "$CONFIG_DIR/rule-set" && validate_egress_rule_digest "$rule" "$digest" || {
-                err "CN 规则缺失或损坏，请先更新规则或关闭限制。"; return 1;
+                if egress_rule_path_safe "$rule"; then
+                    err "CN 规则缺失或损坏，请先更新规则或关闭限制。"
+                else
+                    err "$(egress_rule_permission_hint)"
+                fi
+                return 1
             }
             cp -- "$rule" "$stage/egress-rule.srs" || return 1
         else
@@ -4271,6 +4337,8 @@ prepare_staged_egress_policy() {
                 err "CN 规则下载或原生校验失败，未更改现有策略。"; return 1;
             }
             digest="$(sha256sum "$stage/egress-rule.srs" | awk '{print $1}')" || return 1
+            rule="$(egress_policy_rule_path "$digest")" || return 1
+            egress_rule_publish_action "$rule" "$digest" >/dev/null || return 1
             now="$(date +%s)" || return 1
             version=2
             data="$(jq -c --arg hash "$digest" --argjson now "$now" '.version=2 | .sha256=$hash | .updated_at=$now' <<< "$data")" || return 1
@@ -4289,7 +4357,7 @@ prepare_staged_egress_policy() {
 }
 
 publish_staged_egress_policy() {
-    local stage="$NODE_TRANSACTION_STAGE" data digest target
+    local stage="$NODE_TRANSACTION_STAGE" data digest target action
     [ -f "$stage/egress-state.json" ] || return 0
     data="$(read_egress_policy_state "$stage/egress-state.json")" || return 1
     digest="$(jq -r .sha256 <<< "$data")"
@@ -4298,17 +4366,8 @@ publish_staged_egress_policy() {
         if [ ! -e "$CONFIG_DIR/rule-set" ] && [ ! -L "$CONFIG_DIR/rule-set" ]; then
             install -d -o root -g root -m 700 "$CONFIG_DIR/rule-set" || return 1
         fi
-        node_dir_is_secure "$CONFIG_DIR/rule-set" || return 1
-        if [ -e "$target" ] || [ -L "$target" ]; then
-            if ! validate_egress_rule_digest "$target" "$digest"; then
-                # 不覆盖正在被策略引用的文件，避免内核自动重载早于事务提交。
-                if { [ -f "$NODE_CONFIG_DIR/30-egress-policy.json" ] &&
-                    jq -e --arg path "$target" 'any(.route.rule_set[]?; .path == $path)' "$NODE_CONFIG_DIR/30-egress-policy.json" >/dev/null; } || [ -L "$target" ]; then
-                    err "现有规则内容损坏；请先关闭限制，再更新规则。"; return 1
-                fi
-                node_file_is_secure "$target" && publish_staged_node_file "$stage/egress-rule.srs" "$target" || return 1
-            fi
-        else
+        action="$(egress_rule_publish_action "$target" "$digest")" || return 1
+        if [ "$action" = write ]; then
             publish_staged_node_file "$stage/egress-rule.srs" "$target" || return 1
         fi
     fi
@@ -4321,22 +4380,40 @@ publish_staged_egress_policy() {
 }
 
 apply_egress_policy() {
-    local action="$1" file spec=full active=0 data desired reload=1
+    local action="$1" file spec=full active=0 data desired digest reload=1
     case "$action" in on|off|update|ip:default|ip:prefer_ipv4|ip:prefer_ipv6|ip:ipv4_only) ;; *) return 2 ;; esac
     # 恢复旧快照可能重新启动已紧急停止的服务，留到下次启动 vpsbox 时处理。
     require_no_pending_service_transaction || return 1
     command -v jq >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 || {
         err "缺少 jq 或 sha256sum，无法管理节点出站策略。"; return 1
     }
-    require_valid_node_state_if_present structural || return 1
+    # 复用运行中的规则前先查权限和内容，避免把规则异常报成备份失败。
+    # 关闭和更新仍允许从规则缺失或损坏的状态恢复。
+    case "$action" in
+        off|update) require_valid_node_state_if_present structural || return 1 ;;
+        *) require_valid_node_state_if_present || return 1 ;;
+    esac
     data="$(read_egress_policy_state)" || return 1
+    # 未关联节点的预设和已关闭的策略没有正在引用的规则，开启时另查缓存。
+    if [ "$action" = on ] && { [ "$(jq -r .enabled <<< "$data")" = false ] || ! node_exists; }; then
+        # 已关闭的 v1 策略重新开启时会清空旧 IP 摘要，不能要求旧缓存仍在。
+        digest="$(jq -r 'if .version == 1 and (.enabled | not) then "" else .sha256 end' <<< "$data")" || return 1
+        if [ -n "$digest" ] && ! egress_rule_path_safe "$(egress_policy_rule_path "$digest")"; then
+            err "$(egress_rule_permission_hint)"
+            return 1
+        fi
+        if ! egress_rule_cache_valid "$digest"; then
+            err "缓存的 CN 规则缺失或损坏，请先更新 CN 规则。"
+            return 1
+        fi
+    fi
     if [[ "$action" == ip:* ]]; then
-        if [ "$(jq -r '.ip_strategy // "unset"' <<< "$data")" = "${action#ip:}" ] && validate_egress_policy; then
+        if [ "$(jq -r '.ip_strategy // "unset"' <<< "$data")" = "${action#ip:}" ]; then
             info "IP 出站策略已经是目标状态，无需更改。"; return 0
         fi
     elif [ "$action" != update ]; then
         desired=false; [ "$action" != on ] || desired=true
-        if [ "$(jq -r .enabled <<< "$data")" = "$desired" ] && validate_egress_policy; then
+        if [ "$(jq -r .enabled <<< "$data")" = "$desired" ]; then
             info "回国流量限制已经是目标状态，无需更改。"; return 0
         fi
     fi
@@ -4380,12 +4457,20 @@ egress_policy_summary() {
         [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ] && [ ! -L "$NODE_CONFIG_DIR/30-egress-policy.json" ]; then
         printf '已关闭（默认）\n'; return 0
     fi
-    if ! data="$(read_egress_policy_state)" || ! validate_egress_policy; then
-        printf '异常（状态、配置或规则缺失/损坏）\n'; return 1
-    fi
+    data="$(read_egress_policy_state)" || { printf '异常（出站策略状态无效）\n'; return 1; }
     enabled="$(jq -r .enabled <<< "$data")"; digest="$(jq -r .sha256 <<< "$data")"
+    if [ "$enabled" = true ] && [ -n "$digest" ] && ! egress_rule_path_safe "$(egress_policy_rule_path "$digest")"; then
+        printf '异常（%s）\n' "$(egress_rule_permission_hint)"
+        return 1
+    fi
+    validate_egress_policy || { printf '异常（状态、配置或规则缺失/损坏）\n'; return 1; }
     if [ "$enabled" = false ]; then printf '已关闭';
-    elif ! node_exists; then printf '已开启（待创建节点生效）';
+    elif ! node_exists; then
+        egress_rule_cache_valid "$digest" || {
+            printf '异常（请检查预设的 CN 规则路径及权限，文件缺失或损坏时请更新 CN 规则）\n'
+            return 1
+        }
+        printf '已开启（待创建节点生效）'
     elif service_is_running; then printf '已开启';
     else printf '已开启（服务未运行）'; fi
     if [ "$(jq -r .version <<< "$data")" = 1 ]; then
@@ -4584,7 +4669,10 @@ backup_node_files() {
         digest="$(jq -r .sha256 <<< "$data")"
         if [ -n "$digest" ]; then
             path="$(egress_policy_rule_path "$digest")" || return 1
-            if [ -e "$path" ] || [ -L "$path" ]; then node_dir_is_secure "$CONFIG_DIR/rule-set" || return 1; fi
+            egress_rule_path_safe "$path" backup || {
+                err "CN 规则路径或权限不安全，无法备份，请检查 $CONFIG_DIR/rule-set。"
+                return 1
+            }
             backup_node_file_with_manifest "$path" "$backup_dir/egress-rule.srs" egress-rule.srs "$manifest" || return 1
         else
             printf 'file|egress-rule.srs|absent|-\n' >> "$manifest" || return 1
