@@ -145,6 +145,7 @@ ACTIVE_SSH_TRANSACTION_HAS_PORT_CHANGE=0
 ACTIVE_SSH_FAIL2BAN_INSTALLED=0
 ACTIVE_SSH_FAIL2BAN_WAS_RUNNING=0
 ACTIVE_SSH_FAIL2BAN_MUTATED=0
+ACTIVE_SSH_FAIL2BAN_TRACKING=""
 ACTIVE_FIREWALL_ROLLBACK_DIR=""
 ACTIVE_FIREWALL_ADDITIVE_DIR=""
 ACTIVE_FAIL2BAN_TEST_IP=""
@@ -425,6 +426,10 @@ apt_get_bounded() {
     local limit="$1"
 
     shift
+    # 部分索引下载失败时，APT 默认可能只警告并沿用旧缓存。
+    if [ "${1:-}" = update ]; then
+        set -- -o APT::Update::Error-Mode=any "$@"
+    fi
     retry_bounded_command "$PACKAGE_RETRY_MAX" "$PACKAGE_RETRY_DELAY" "$limit" \
         apt-get \
         -o "Acquire::Retries=1" \
@@ -2154,10 +2159,17 @@ manifest_remove() {
 }
 
 backup_change_file_once() {
-    local name="$1" target="$2" state backup
+    local name="$1" target="$2" state backup tracking_state
     [[ "$name" =~ ^[A-Z0-9_]+$ ]] || return 1
-    state="$(manifest_value "BACKUP_$name" 2>/dev/null || true)"
-    [ -n "$state" ] && return 0
+    tracking_state="$(change_restore_state "$name")" || return 1
+    state="$(manifest_value_readonly "BACKUP_$name" 2>/dev/null || true)"
+    if [ -n "$state" ] || [ "$tracking_state" != none ]; then
+        change_backup_record_is_valid "$name" || {
+            err "$name 的原始备份记录不完整，已拒绝继续修改。"
+            return 1
+        }
+        return 0
+    fi
     backup="$CHANGE_BACKUP_DIR/$name"
     if [ -e "$backup" ] || [ -L "$backup" ]; then
         err "备份保存位置已存在但没有对应记录，已拒绝覆盖：$backup"
@@ -2223,10 +2235,7 @@ cancel_unmodified_change_transaction() {
         manifest_remove "PENDING_$name"
         return
     fi
-    rm -f -- "$CHANGE_BACKUP_DIR/$name" || failed=1
-    manifest_remove "BACKUP_$name" || failed=1
-    manifest_remove "PENDING_$name" || failed=1
-    manifest_remove "APPLIED_$name" || failed=1
+    clear_change_tracking "$name" || failed=1
     for key in "$@"; do
         manifest_remove "$key" || failed=1
     done
@@ -2234,32 +2243,30 @@ cancel_unmodified_change_transaction() {
 }
 
 change_restore_state() {
-    local name="$1"
-
-    if [ "$(manifest_value "PENDING_$name" 2>/dev/null || true)" = "1" ]; then
-        printf '%s\n' pending
-    # APPLIED 表示当前版本已经提交、仍可由恢复菜单处理的变更。
-    elif [ "$(manifest_value "APPLIED_$name" 2>/dev/null || true)" = "1" ]; then
-        printf '%s\n' applied
-    else
-        printf '%s\n' none
-    fi
+    ensure_change_store || return 1
+    change_restore_state_readonly "$1"
 }
 
 change_restore_state_readonly() {
-    local name="$1"
+    local name="$1" prefix value
 
-    if [ "$(manifest_value_readonly "PENDING_$name" 2>/dev/null || true)" = "1" ]; then
-        printf '%s\n' pending
-    elif [ "$(manifest_value_readonly "APPLIED_$name" 2>/dev/null || true)" = "1" ]; then
-        printf '%s\n' applied
-    else
-        printf '%s\n' none
+    if [ -L "$VPSBOX_STATE_DIR" ] || [ -L "$CHANGE_MANIFEST" ]; then
+        return 1
     fi
-}
-
-change_needs_restore() {
-    [ "$(change_restore_state "$1")" != none ]
+    if [ ! -e "$CHANGE_MANIFEST" ]; then
+        printf '%s\n' none
+        return 0
+    fi
+    for prefix in PENDING APPLIED; do
+        if value="$(manifest_value_checked "${prefix}_$name")"; then
+            [ "$value" = 1 ] || return 1
+            printf '%s\n' "${prefix,,}"
+            return 0
+        else
+            [ "$?" -eq 1 ] || return 1
+        fi
+    done
+    printf '%s\n' none
 }
 
 change_applied_recorded_readonly() {
@@ -2300,7 +2307,11 @@ restore_change_file() {
 clear_change_tracking() {
     local name="$1" failed=0
 
-    rm -f "$CHANGE_BACKUP_DIR/$name" || failed=1
+    # 准备阶段可能因同名旧备份而失败，只删除本清单明确登记的文件。
+    # 旧 SSH 记录使用 present，也可能仅留下待退役的 SSHD_* 备份。
+    if [[ "$name" == SSHD_* ]] || [ "$(manifest_value "BACKUP_$name" 2>/dev/null || true)" = file ]; then
+        rm -f -- "$CHANGE_BACKUP_DIR/$name" || return 1
+    fi
     manifest_remove "BACKUP_$name" || failed=1
     manifest_remove "APPLIED_$name" || failed=1
     manifest_remove "PENDING_$name" || failed=1
@@ -9207,16 +9218,10 @@ ntp_service_state_is_healthy() {
     fi
 }
 
-ntp_unit_state_matches() {
-    local unit="$1" existed="$2" enabled="$3" active="$4"
+systemd_unit_state_matches() {
+    local unit="$1" enabled="$2" active="$3"
     local enabled_state active_state
 
-    if [ "$existed" = "absent" ]; then
-        ! systemd_unit_exists "${unit}.service"
-        return
-    fi
-    [ "$existed" = "present" ] || return 1
-    systemd_unit_exists "${unit}.service" || return 1
     enabled_state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
     active_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
     case "$enabled:$enabled_state" in
@@ -9240,10 +9245,6 @@ restore_ntp_service_runtime_state() {
     restore_ntp_unit_state "$svc" present \
         "$chrony_enabled" "$chrony_active" || failed=1
     restore_ntp_unit_state systemd-timesyncd "$timesyncd_unit" \
-        "$timesyncd_enabled" "$timesyncd_active" || failed=1
-    ntp_unit_state_matches "$svc" present \
-        "$chrony_enabled" "$chrony_active" || failed=1
-    ntp_unit_state_matches systemd-timesyncd "$timesyncd_unit" \
         "$timesyncd_enabled" "$timesyncd_active" || failed=1
     return "$failed"
 }
@@ -9420,6 +9421,7 @@ restore_ntp_unit_state() {
     if [ "$existed" = "absent" ]; then
         if systemd_unit_exists "${unit}.service"; then
             systemctl disable --now "$unit" >/dev/null 2>&1 || return 1
+            systemd_unit_state_matches "$unit" disabled inactive || return 1
         fi
         return 0
     fi
@@ -9435,6 +9437,7 @@ restore_ntp_unit_state() {
     else
         systemctl stop "$unit" >/dev/null || return 1
     fi
+    systemd_unit_state_matches "$unit" "$enabled" "$active"
 }
 
 restore_ntp_snapshot_file() {
@@ -9549,6 +9552,18 @@ rollback_active_ntp_operation() {
     fi
 }
 
+stop_chrony_before_restore() {
+    local svc="$1"
+
+    systemctl stop "$svc" >/dev/null 2>&1 && return 0
+    # 首次安装未成功时可能还没有服务，此时仍需恢复安装前的文件。
+    if ! ntp_package_installed chrony && ! systemd_unit_exists "$svc.service"; then
+        return 0
+    fi
+    err "无法停止 $svc，已保留 NTP 恢复记录。"
+    return 1
+}
+
 rollback_ntp_runtime_state() {
     local snapshot_dir="$1" conf="$2" source_file="$3" svc="$4"
     local chrony_package="$5" timesyncd_package="$6"
@@ -9556,7 +9571,7 @@ rollback_ntp_runtime_state() {
     local timesyncd_unit="${10}" timesyncd_enabled="${11}" timesyncd_active="${12}"
     local failed=0
 
-    systemctl stop "$svc" >/dev/null 2>&1 || true
+    stop_chrony_before_restore "$svc" || return 1
     restore_ntp_packages_to_state "$chrony_package" "$timesyncd_package" || failed=1
     restore_ntp_snapshot_file "$snapshot_dir" conf "$conf" || failed=1
     restore_ntp_snapshot_file "$snapshot_dir" sources "$source_file" || failed=1
@@ -9668,7 +9683,7 @@ restore_recorded_ntp_change() {
         return 1
     fi
 
-    systemctl stop "$svc" >/dev/null 2>&1 || true
+    stop_chrony_before_restore "$svc" || return 1
     restore_ntp_packages_to_state "$chrony_package" "$timesyncd_package" ||
         failed=1
     restore_change_file NTP_CONF "$(chrony_conf_path)" || failed=1
@@ -10484,7 +10499,8 @@ write_systemd_resolved_dns() {
     info "检测到 systemd-resolved，已写入：$conf_file"
     warn "Domains=~. 会让 systemd-resolved 将全局 DNS 查询交给上述服务器。"
     info "正在重启 systemd-resolved 以应用 DNS，不会重启 VPS..."
-    if ! retry 3 2 systemctl restart systemd-resolved; then
+    if ! retry 3 2 systemctl restart systemd-resolved ||
+        ! systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         err "重启 systemd-resolved 失败，请检查 systemctl status systemd-resolved --no-pager。"
         if rollback_active_dns_operation; then
             info "已恢复修改前的 systemd-resolved DNS 配置。"
@@ -11348,6 +11364,14 @@ sync_fail2ban_sshd_port() {
         info "Fail2ban SSH 防护配置已是当前状态，无需重复同步。"
         return 0
     fi
+    if [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ]; then
+        # 同步成功后 SSH 防火墙仍可能失败，外层回滚需要区分新建和已有的基线。
+        ACTIVE_SSH_FAIL2BAN_TRACKING="$(change_restore_state_readonly FAIL2BAN_SSHD)" || return 1
+        if [ "$ACTIVE_SSH_FAIL2BAN_TRACKING" = pending ]; then
+            err "Fail2ban 有未完成的事务，请先在恢复菜单中处理。"
+            return 1
+        fi
+    fi
     [ "$(fail2ban_service_state)" = "运行中" ] && was_running=1
     manifest_set_once FAIL2BAN_ACTIVE "$([ "$was_running" -eq 1 ] && echo active || echo inactive)" || return 1
     if fail2ban_service_is_enabled; then
@@ -11925,6 +11949,7 @@ begin_ssh_runtime_transaction() {
     ACTIVE_SSH_FAIL2BAN_INSTALLED="$fail2ban_installed_before"
     ACTIVE_SSH_FAIL2BAN_WAS_RUNNING="$fail2ban_running_before"
     ACTIVE_SSH_FAIL2BAN_MUTATED=0
+    ACTIVE_SSH_FAIL2BAN_TRACKING=""
     # 最后登记目录作为活动标记；在此之前尚未修改正式配置。
     ACTIVE_SSH_TRANSACTION_DIR="$snapshot_dir"
 }
@@ -11939,6 +11964,7 @@ cancel_ssh_runtime_transaction() {
     ACTIVE_SSH_FAIL2BAN_INSTALLED=0
     ACTIVE_SSH_FAIL2BAN_WAS_RUNNING=0
     ACTIVE_SSH_FAIL2BAN_MUTATED=0
+    ACTIVE_SSH_FAIL2BAN_TRACKING=""
     remove_ssh_restore_snapshot "$snapshot_dir"
 }
 
@@ -11959,6 +11985,7 @@ commit_ssh_runtime_transaction() {
     ACTIVE_SSH_FAIL2BAN_WAS_RUNNING=0
     ACTIVE_SSH_FAIL2BAN_MUTATED=0
     if remove_ssh_restore_snapshot "$snapshot_dir"; then
+        ACTIVE_SSH_FAIL2BAN_TRACKING=""
         if [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
             firewall_discard_port_transition || warn "SSH 事务已结束，但防火墙临时快照未能清理。"
             ACTIVE_SSH_FIREWALL_TRANSITION=0
@@ -12004,6 +12031,14 @@ rollback_active_ssh_transaction() {
         { [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] || firewall_runtime_enabled; }; then
         ssh_firewall_sync_current_safe_ports || return 1
     fi
+    case "${ACTIVE_SSH_FAIL2BAN_TRACKING:-}" in
+        none)
+            clear_change_tracking FAIL2BAN_SSHD || return 1
+            manifest_remove FAIL2BAN_ACTIVE || return 1
+            manifest_remove FAIL2BAN_ENABLED || return 1
+            ;;
+        applied) manifest_remove PENDING_FAIL2BAN_SSHD || return 1 ;;
+    esac
     # 已恢复的状态也要等 SSH 快照清理成功后才能结束端口事务。
     commit_ssh_runtime_transaction
 }
@@ -12531,8 +12566,8 @@ prepare_tcp_buffer_change() {
     local old_core_rmem old_core_wmem old_tcp_rmem old_tcp_wmem staged_file
 
     read -r old_core_rmem old_core_wmem old_tcp_rmem old_tcp_wmem <<< "$runtime_values"
-    if ! backup_change_file_once TCP_BUFFER_CONF "$TCP_BUFFER_CONF" ||
-        ! manifest_set_once TCP_BUFFER_RMEM_MAX "$old_core_rmem" ||
+    backup_change_file_once TCP_BUFFER_CONF "$TCP_BUFFER_CONF" || return 1
+    if ! manifest_set_once TCP_BUFFER_RMEM_MAX "$old_core_rmem" ||
         ! manifest_set_once TCP_BUFFER_WMEM_MAX "$old_core_wmem" ||
         ! manifest_set_once TCP_BUFFER_TCP_RMEM "$old_tcp_rmem" ||
         ! manifest_set_once TCP_BUFFER_TCP_WMEM "$old_tcp_wmem"; then
@@ -12834,9 +12869,9 @@ prepare_bbr_change() {
         err "内核不支持 tcp_bbr 或 sch_fq，未写入持久化配置。"
         return 1
     fi
-    if ! backup_change_file_once BBR_CONF "$BBR_CONF" ||
-        ! manifest_set_once BBR_CC "${old_cc:-unknown}" ||
-        ! manifest_set_once BBR_FQ "${old_fq:-unknown}"; then
+    backup_change_file_once BBR_CONF "$BBR_CONF" || return 1
+    if ! manifest_set_once BBR_CC "$old_cc" ||
+        ! manifest_set_once BBR_FQ "$old_fq"; then
         cancel_unmodified_bbr_change || true
         err "记录 BBR 原配置失败，已取消修改。"
         return 1
@@ -12923,8 +12958,12 @@ enable_bbr_fq() {
         cancel_unmodified_bbr_change || return 1
     fi
 
-    old_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-    old_fq="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+    if ! old_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" ||
+        ! old_fq="$(sysctl -n net.core.default_qdisc 2>/dev/null)" ||
+        [ -z "$old_cc" ] || [ -z "$old_fq" ]; then
+        err "无法读取当前 BBR + fq 运行参数，已取消修改。"
+        return 1
+    fi
     prepare_bbr_change "$old_cc" "$old_fq" tmp || return 1
 
     if ! sysctl -p "$tmp" >/dev/null 2>&1 || ! bbr_fq_runtime_is_current; then
@@ -13038,7 +13077,22 @@ fail2ban_install_state_is_accepted() {
         [ "$(fail2ban_sshd_state)" = "已启用" ]
 }
 
+require_fail2ban_outside_ssh_transaction() {
+    if ssh_transaction_pending; then
+        err "SSH 端口事务尚未完成，暂不能单独安装或恢复 Fail2ban。"
+        return 1
+    fi
+}
+
 install_fail2ban() {
+    local tracking_state
+
+    require_fail2ban_outside_ssh_transaction || return 1
+    tracking_state="$(change_restore_state_readonly FAIL2BAN_SSHD)" || return 1
+    if [ "$tracking_state" = pending ]; then
+        err "Fail2ban 有未完成的事务，请先在恢复菜单中处理。"
+        return 1
+    fi
     detect_os
     if fail2ban_sshd_configuration_healthy; then
         ensure_fail2ban_nftables_dependency || return 1
@@ -17593,7 +17647,7 @@ self_check_maintenance() {
     local max_file max_use state
 
     state="$(journald_limit_state)"
-    if [ "$state" = "不支持" ]; then
+    if [ "$state" = "不支持" ] || [ "$state" = "未启用持久化" ]; then
         check_info "日志限制" "$state"
     elif [ -e "$JOURNALD_VPSBOX_CONF" ] || [ -L "$JOURNALD_VPSBOX_CONF" ]; then
         if [ "$state" = "已配置" ] &&
@@ -18025,33 +18079,19 @@ cleanup_preview() {
 cleanup_old_temp_files() {
     local path="$1"
     [ -d "$path" ] || return 0
-    find "$path" -xdev -maxdepth 1 -type f -user root -name 'vpsbox-*' -mtime +7 -print -delete 2>/dev/null || true
+    find "$path" -xdev -maxdepth 1 -type f -user root -name 'vpsbox-*' -mtime +7 -print -delete 2>/dev/null
 }
 
 cleanup_old_temp_dirs() {
-    local base="$1" path
+    local base="$1" path failed=0
 
     case "$base" in
         /tmp|/var/tmp) ;;
         *) return 1 ;;
     esac
     [ -d "$base" ] && [ ! -L "$base" ] || return 0
-    while IFS= read -r -d '' path; do
-        [ -d "$path" ] && [ ! -L "$path" ] || continue
-        case "$path" in
-            "${ACTIVE_NODE_BACKUP:-}") continue ;;
-        esac
-        case "$path" in
-            "$base"/vpsbox-node-backup.*|\
-            "$base"/vpsbox-sing-box-release.*|\
-            "$base"/vpsbox-sing-box-update.*|\
-            "$base"/vpsbox-chrony.*|\
-            "$base"/vpsbox-bbr.*|\
-            "$base"/vpsbox-journald.*)
-                rm -rf -- "$path" || warn "清理遗留临时目录失败：$path"
-                ;;
-        esac
-    done < <(
+    # 通过 pipefail 同时保留 find 和删除步骤的失败状态。
+    {
         find "$base" -xdev -mindepth 1 -maxdepth 1 -type d -user root -mtime +7 \
             \( -name 'vpsbox-node-backup.*' \
             -o -name 'vpsbox-sing-box-release.*' \
@@ -18060,10 +18100,29 @@ cleanup_old_temp_dirs() {
             -o -name 'vpsbox-bbr.*' \
             -o -name 'vpsbox-journald.*' \) \
             -print0 2>/dev/null
-    )
+    } | {
+        while IFS= read -r -d '' path; do
+            [ -d "$path" ] && [ ! -L "$path" ] || continue
+            case "$path" in
+                "${ACTIVE_NODE_BACKUP:-}"|"${ACTIVE_NTP_SNAPSHOT:-}") continue ;;
+            esac
+            case "$path" in
+                "$base"/vpsbox-node-backup.*|\
+                "$base"/vpsbox-sing-box-release.*|\
+                "$base"/vpsbox-sing-box-update.*|\
+                "$base"/vpsbox-chrony.*|\
+                "$base"/vpsbox-bbr.*|\
+                "$base"/vpsbox-journald.*)
+                    rm -rf -- "$path" || { warn "清理遗留临时目录失败：$path"; failed=1; }
+                    ;;
+            esac
+        done
+        return "$failed"
+    }
 }
 
-manifest_value_for_backup_cleanup() {
+# 只读查询区分键不存在（1）和清单不可用（2）。
+manifest_value_checked() {
     local key="$1"
 
     [[ "$key" =~ ^[A-Z0-9_]+$ ]] || return 2
@@ -18072,6 +18131,7 @@ manifest_value_for_backup_cleanup() {
     awk -F= -v key="$key" '
         $0 !~ /^[A-Z0-9_]+=[A-Za-z0-9_.:,-]+$/ { invalid=1; next }
         seen[$1]++ { invalid=1; next }
+        $1 ~ /^(PENDING|APPLIED)_/ && $2 != "1" { invalid=1; next }
         $1 == key { value=$2; found=1 }
         END {
             if (invalid) exit 2
@@ -18092,7 +18152,7 @@ cleanup_orphaned_change_backups() {
         [ -f "$backup" ] && [ ! -L "$backup" ] || continue
         name="${backup##*/}"
         [[ "$name" =~ ^[A-Z0-9_]+$ ]] || continue
-        if state="$(manifest_value_for_backup_cleanup "BACKUP_$name" 2>/dev/null)"; then
+        if state="$(manifest_value_checked "BACKUP_$name" 2>/dev/null)"; then
             case "$state" in
                 file) continue ;;
                 absent) ;;
@@ -18108,7 +18168,7 @@ cleanup_orphaned_change_backups() {
                 return 1
             fi
         fi
-        old_file="$(find "$backup" -xdev -type f -mtime +30 -print -quit 2>/dev/null || true)"
+        old_file="$(find "$backup" -xdev -type f -mtime +30 -print -quit 2>/dev/null)" || return 1
         [ -n "$old_file" ] || continue
         if find "$backup" -xdev -type f -mtime +30 -delete 2>/dev/null; then
             info "已清理未引用的 vpsbox 备份：$name"
@@ -18120,7 +18180,7 @@ cleanup_orphaned_change_backups() {
 }
 
 cleanup_system_garbage() {
-    local confirm journal_confirm
+    local confirm journal_confirm path failed=0
     echo "将扫描并清理：包管理器缓存、超过 7 天的 vpsbox 临时文件、未引用的 vpsbox 过期备份。"
     echo "不会清理节点配置、用户主目录、Docker 数据卷或数据库。"
     cleanup_preview
@@ -18130,27 +18190,32 @@ cleanup_system_garbage() {
     fi
     [ "$confirm" = "YES" ] || { info "已取消清理。"; return 0; }
 
-    if command -v apt-get >/dev/null 2>&1; then apt-get clean || warn "APT 缓存清理失败。"; fi
-    if command -v dnf >/dev/null 2>&1; then dnf clean all || warn "DNF 缓存清理失败。"; fi
-    if command -v yum >/dev/null 2>&1; then yum clean all || warn "YUM 缓存清理失败。"; fi
-    if command -v apk >/dev/null 2>&1; then apk cache clean || warn "APK 缓存清理失败。"; fi
-    cleanup_old_temp_files /tmp
-    cleanup_old_temp_files /var/tmp
-    cleanup_old_temp_dirs /tmp
-    cleanup_old_temp_dirs /var/tmp
-    cleanup_orphaned_change_backups || warn "vpsbox 未引用备份清理不完整。"
+    if command -v apt-get >/dev/null 2>&1; then apt-get clean || { warn "APT 缓存清理失败。"; failed=1; }; fi
+    if command -v dnf >/dev/null 2>&1; then dnf clean all || { warn "DNF 缓存清理失败。"; failed=1; }; fi
+    if command -v yum >/dev/null 2>&1; then yum clean all || { warn "YUM 缓存清理失败。"; failed=1; }; fi
+    if command -v apk >/dev/null 2>&1; then apk cache clean || { warn "APK 缓存清理失败。"; failed=1; }; fi
+    for path in /tmp /var/tmp; do
+        cleanup_old_temp_files "$path" || { warn "$path 临时文件清理失败。"; failed=1; }
+        cleanup_old_temp_dirs "$path" || { warn "$path 临时目录清理失败。"; failed=1; }
+    done
+    cleanup_orphaned_change_backups || { warn "vpsbox 未引用备份清理不完整。"; failed=1; }
     if command -v journalctl >/dev/null 2>&1; then
         if ! read -r -p "是否清理超过 30 天的 systemd 日志？请输入 YES，其他输入跳过：" journal_confirm; then
             journal_confirm=""
         fi
         if [ "$journal_confirm" = "YES" ]; then
-            journalctl --vacuum-time=30d || warn "systemd 历史日志清理失败。"
+            journalctl --vacuum-time=30d || { warn "systemd 历史日志清理失败。"; failed=1; }
         else
             info "已跳过 systemd 历史日志清理。"
         fi
     fi
-    info "垃圾清理完成，当前占用："
+    if [ "$failed" -ne 0 ]; then
+        err "部分项目清理失败，请检查以上提示。当前占用："
+    else
+        info "垃圾清理完成，当前占用："
+    fi
     cleanup_preview
+    return "$failed"
 }
 
 system_change_items() {
@@ -18187,7 +18252,10 @@ system_change_state() {
     members="$(system_change_members "$item")" || return $?
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        state="$(change_restore_state "$name")"
+        state="$(change_restore_state_readonly "$name")" || {
+            err "系统变更清单不可读或已损坏，请检查 $CHANGE_MANIFEST" >&2
+            return 1
+        }
         case "$state" in
             pending)
                 printf '%s\n' pending
@@ -18200,7 +18268,10 @@ system_change_state() {
 }
 
 system_change_state_text() {
-    case "$(system_change_state "$1")" in
+    local state
+
+    state="$(system_change_state "$1" 2>/dev/null)" || { echo "清单异常"; return 1; }
+    case "$state" in
         pending) printf '%s\n' "未完成，可恢复" ;;
         applied) printf '%s\n' "可恢复" ;;
         none) printf '%s\n' "无记录" ;;
@@ -18227,10 +18298,11 @@ show_vpsbox_changes() {
 }
 
 recorded_system_changes_present() {
-    local item
+    local item state
 
     while IFS= read -r item; do
-        case "$(system_change_state "$item")" in
+        state="$(system_change_state "$item")" || return 2
+        case "$state" in
             pending|applied) return 0 ;;
         esac
     done < <(system_change_items)
@@ -18239,10 +18311,12 @@ recorded_system_changes_present() {
 
 restore_dns_system_change() {
     local restore_resolv=0 restore_resolved=0 failed=0
-    local snapshot=""
+    local snapshot="" state
 
-    change_needs_restore DNS_RESOLV && restore_resolv=1
-    change_needs_restore DNS_RESOLVED && restore_resolved=1
+    state="$(change_restore_state DNS_RESOLV)" || return 1
+    [ "$state" = none ] || restore_resolv=1
+    state="$(change_restore_state DNS_RESOLVED)" || return 1
+    [ "$state" = none ] || restore_resolved=1
     if { [ "$restore_resolv" -eq 1 ] && ! change_backup_record_is_valid DNS_RESOLV; } ||
         { [ "$restore_resolved" -eq 1 ] && ! change_backup_record_is_valid DNS_RESOLVED; }; then
         err "IPv4 DNS 恢复记录不完整，已拒绝修改系统。"
@@ -18253,7 +18327,8 @@ restore_dns_system_change() {
     [ "$restore_resolved" -eq 0 ] ||
         restore_change_file DNS_RESOLVED "$RESOLVED_VPSBOX_CONF" || failed=1
     [ "$failed" -eq 0 ] || return 1
-    if resolv_conf_managed_by_systemd_resolved; then
+    # 按实际恢复的 drop-in 重新加载，避免服务枚举失败时跳过验收。
+    if [ "$restore_resolved" -eq 1 ]; then
         systemctl restart systemd-resolved || return 1
         systemctl is-active --quiet systemd-resolved 2>/dev/null || return 1
     fi
@@ -18276,18 +18351,15 @@ restore_bbr_system_change() {
 
     cc="$(manifest_value BBR_CC 2>/dev/null || true)"
     fq="$(manifest_value BBR_FQ 2>/dev/null || true)"
+    # 旧版本可能把读取失败的参数记为 unknown，无法据此恢复原值。
     change_backup_record_is_valid BBR_CONF &&
-        [ -n "$cc" ] && [ -n "$fq" ] || {
+        [ -n "$cc" ] && [ "$cc" != unknown ] &&
+        [ -n "$fq" ] && [ "$fq" != unknown ] || {
         err "BBR + fq 恢复记录不完整，已拒绝修改系统。"
         return 1
     }
     restore_change_file BBR_CONF "$BBR_CONF" || return 1
-    if [ "$cc" != "unknown" ]; then
-        sysctl -w "net.ipv4.tcp_congestion_control=$cc" >/dev/null 2>&1 || return 1
-    fi
-    if [ "$fq" != "unknown" ]; then
-        sysctl -w "net.core.default_qdisc=$fq" >/dev/null 2>&1 || return 1
-    fi
+    restore_bbr_runtime_values "$cc" "$fq" || return 1
 
     clear_change_tracking BBR_CONF || failed=1
     manifest_remove BBR_CC || failed=1
@@ -18325,6 +18397,7 @@ restore_tcp_buffer_system_change() {
 restore_fail2ban_system_change() {
     local fail2ban_active fail2ban_enabled failed=0
 
+    require_fail2ban_outside_ssh_transaction || return 1
     fail2ban_active="$(manifest_value FAIL2BAN_ACTIVE 2>/dev/null || true)"
     fail2ban_enabled="$(manifest_value FAIL2BAN_ENABLED 2>/dev/null || true)"
     case "$fail2ban_active:$fail2ban_enabled" in
@@ -18353,6 +18426,7 @@ restore_fail2ban_system_change() {
             else
                 systemctl stop fail2ban || return 1
             fi
+            systemd_unit_state_matches fail2ban "$fail2ban_enabled" "$fail2ban_active" || return 1
         elif [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
             if [ "$fail2ban_enabled" = "enabled" ]; then
                 rc-update add fail2ban default || return 1
@@ -18392,10 +18466,16 @@ restore_journald_system_change() {
 }
 
 restore_ntp_system_change() {
+    local snapshot="${ACTIVE_NTP_SNAPSHOT:-}"
+
     restore_recorded_ntp_change || {
         err "当前环境无法恢复 systemd 管理的 NTP 状态。"
         return 1
     }
+    # 手动恢复首次基线后，退出清理不能再回放失败重试前的快照。
+    clear_active_ntp_operation
+    [ -z "$snapshot" ] || cleanup_ntp_snapshot "$snapshot" ||
+        warn "NTP 已恢复，但临时快照清理失败：$snapshot"
     clear_ntp_change_tracking
 }
 
@@ -18441,12 +18521,13 @@ restore_vpsbox_system_changes() {
     local skip_confirmation="${1:-0}" confirm item state
     local restored=0 failed=0 absent=0
 
-    if ! recorded_system_changes_present; then
+    recorded_system_changes_present || {
+        [ "$?" -eq 1 ] || return 1
         info "当前没有可恢复的 vpsbox 系统改动。"
         return 0
-    fi
+    }
     if [ "$skip_confirmation" != "1" ]; then
-        show_vpsbox_changes
+        show_vpsbox_changes || return 1
         if ! read -r -p "恢复上述 vpsbox 已记录的系统设置？请输入 YES：" confirm; then
             info "输入已结束，已取消恢复。"
             return 0
@@ -18485,9 +18566,12 @@ restore_vpsbox_system_changes() {
 offer_restore_recorded_changes_before_uninstall() {
     local confirm
 
-    recorded_system_changes_present || return 0
+    recorded_system_changes_present || {
+        [ "$?" -eq 1 ] || return 1
+        return 0
+    }
     echo "检测到 vpsbox 已记录且可恢复的系统设置："
-    show_vpsbox_changes
+    show_vpsbox_changes || return 1
     if ! read -r -p "是否在卸载前恢复上述系统设置？请输入 YES 恢复，其他输入保留现状：" confirm; then
         err "未能读取恢复选择，已取消卸载。"
         return 1
@@ -18734,25 +18818,38 @@ journald_conf_value() {
     local key="$1"
     local rendered value
 
-    if command -v systemd-analyze >/dev/null 2>&1 &&
-        rendered="$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null)"; then
-        value="$(awk -F= -v key="$key" '$0 ~ "^[[:space:]]*" key "=" { value=$2 } END { print value }' <<< "$rendered")"
-    else
-        value="$(grep -h -E "^[[:space:]]*$key=" /etc/systemd/journald.conf "$JOURNALD_VPSBOX_CONF" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    if ! rendered="$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null)"; then
+        # 旧版 systemd 可能没有 cat-config，按主配置、托管片段的顺序读取。
+        rendered="$(grep -h -E "^[[:space:]]*(\[|${key}[[:space:]]*=)" /etc/systemd/journald.conf "$JOURNALD_VPSBOX_CONF" 2>/dev/null || true)"
     fi
+    value="$(awk -v key="$key" '
+        /^[[:space:]]*\[/ { journal = ($0 ~ /^[[:space:]]*\[Journal\][[:space:]]*$/); next }
+        journal && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            value=$0
+        }
+        END { print value }
+    ' <<< "$rendered")" || return 1
     [ -n "$value" ] || return 1
     printf '%s\n' "$value"
 }
 
 journald_limit_state() {
-    local max_use
-    local max_file
+    local max_use max_file storage
 
     if ! is_systemd; then
         echo "不支持"
         return 0
     fi
 
+    # SystemMax* 只限制持久化日志，不能据此判断内存日志的 RuntimeMax*。
+    storage="$(journald_conf_value Storage || echo auto)"
+    if [ "$storage" = volatile ] || [ "$storage" = none ] ||
+        { [ "$storage" = auto ] && [ ! -d /var/log/journal ]; }; then
+        echo "未启用持久化"
+        return 0
+    fi
     max_use="$(journald_conf_value SystemMaxUse || true)"
     max_file="$(journald_conf_value SystemMaxFileSize || true)"
 
@@ -18763,8 +18860,18 @@ journald_limit_state() {
     fi
 }
 
+render_journald_limit() {
+    # --- BEGIN GENERATED TEMPLATE: journald drop-in ---
+    cat <<EOF
+[Journal]
+SystemMaxUse=500M
+SystemMaxFileSize=50M
+EOF
+    # --- END GENERATED TEMPLATE: journald drop-in ---
+}
+
 limit_systemd_journal() {
-    local conf_dir backup_dir tmp had_old=0 confirm
+    local conf_dir backup_dir tmp had_old=0 confirm state
 
     if ! is_systemd; then
         err "未检测到 systemd，无法配置 systemd-journald。"
@@ -18776,7 +18883,17 @@ limit_systemd_journal() {
         return 1
     fi
 
-    if [ "$(journald_limit_state)" = "已配置" ] &&
+    state="$(change_restore_state_readonly JOURNALD_CONF)" || return 1
+    if [ "$state" = pending ]; then
+        err "journald 有未完成的事务，请先在恢复菜单中处理。"
+        return 1
+    fi
+    state="$(journald_limit_state)"
+    if [ "$state" = "未启用持久化" ]; then
+        err "journald 未启用持久化，磁盘日志限制不适用，未修改存储方式或内存限制。"
+        return 1
+    fi
+    if [ "$state" = "已配置" ] &&
         systemctl is-active --quiet systemd-journald 2>/dev/null; then
         info "systemd 日志限制已正确生效，无需重复写入或重启服务。"
         info "当前日志占用：$(journal_disk_usage)"
@@ -18791,34 +18908,36 @@ limit_systemd_journal() {
         return 1
     fi
     mkdir -p "$conf_dir" || return 1
-    backup_change_file_once JOURNALD_CONF "$JOURNALD_VPSBOX_CONF" || { err "记录 journald 原配置失败，已取消修改。"; return 1; }
     backup_dir="$(mktemp -d /tmp/vpsbox-journald.XXXXXX)" || return 1
     if [ -e "$JOURNALD_VPSBOX_CONF" ]; then
         cp -a "$JOURNALD_VPSBOX_CONF" "$backup_dir/99-vpsbox.conf" || { rm -rf "$backup_dir"; err "备份 journald 配置失败。"; return 1; }
         had_old=1
     fi
-    begin_change_transaction JOURNALD_CONF || { rm -rf "$backup_dir"; err "记录 journald 修改事务失败，已取消修改。"; return 1; }
     tmp="$(mktemp "$conf_dir/.99-vpsbox.XXXXXX")" || { rm -rf "$backup_dir"; return 1; }
-    # --- BEGIN GENERATED TEMPLATE: journald drop-in ---
-    cat > "$tmp" <<EOF
-[Journal]
-SystemMaxUse=500M
-SystemMaxFileSize=50M
-EOF
-    # --- END GENERATED TEMPLATE: journald drop-in ---
-    if ! chown root:root "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$JOURNALD_VPSBOX_CONF"; then
+    if ! render_journald_limit > "$tmp" || ! chown root:root "$tmp" || ! chmod 644 "$tmp" ||
+        ! backup_change_file_once JOURNALD_CONF "$JOURNALD_VPSBOX_CONF"; then
         rm -f "$tmp"
         rm -rf "$backup_dir"
+        err "准备 journald 配置或备份失败。"
+        return 1
+    fi
+    if ! begin_change_transaction JOURNALD_CONF || ! mv -f "$tmp" "$JOURNALD_VPSBOX_CONF"; then
+        rm -f "$tmp"
+        rm -rf "$backup_dir"
+        cancel_unmodified_change_transaction JOURNALD_CONF || warn "journald 恢复记录未能完整撤销。"
         err "写入 journald 配置失败。"
         return 1
     fi
 
-    if ! systemctl restart systemd-journald || ! systemctl is-active --quiet systemd-journald || [ "$(journald_conf_value SystemMaxUse || true)" != "500M" ] || [ "$(journald_conf_value SystemMaxFileSize || true)" != "50M" ]; then
+    if ! systemctl restart systemd-journald || ! systemctl is-active --quiet systemd-journald ||
+        [ "$(journald_limit_state)" != "已配置" ]; then
         err "journald 配置未生效，正在恢复原配置。"
         if restore_root_file_snapshot \
             "$backup_dir/99-vpsbox.conf" "$JOURNALD_VPSBOX_CONF" "$had_old" &&
-            systemctl restart systemd-journald >/dev/null 2>&1; then
+            systemctl restart systemd-journald >/dev/null 2>&1 &&
+            systemctl is-active --quiet systemd-journald; then
             rm -rf "$backup_dir"
+            cancel_unmodified_change_transaction JOURNALD_CONF || warn "journald 恢复记录未能完整撤销。"
             err "journald 配置未生效，已恢复修改前的配置与服务。"
         else
             err "journald 配置未生效，且未能完整恢复；恢复菜单中的原始基线仍保留。"

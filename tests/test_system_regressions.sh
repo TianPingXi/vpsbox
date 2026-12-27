@@ -51,6 +51,7 @@ test_clear_change_tracking_reports_partial_failure() {
 
     reset_change_store clear-tracking
     : > "$CHANGE_BACKUP_DIR/TEST"
+    manifest_set BACKUP_TEST file
     manifest_remove() {
         printf '%s\n' "$1" >> "$log"
         [ "$1" != "BACKUP_TEST" ]
@@ -275,6 +276,75 @@ test_atomic_snapshot_restore_move_failure_preserves_target() {
         [ -z "$(find "$(dirname "$target")" -maxdepth 1 -name '.vpsbox-restore.*' -print -quit)" ] ||
             fail "最终替换失败后应清理临时恢复文件"
     )
+}
+
+test_apt_update_rejects_partial_index_failure() {
+    local log="$TEST_TMP/apt-partial.log"
+    detect_os() { OS=debian; }
+    retry_bounded_command() {
+        printf '%s\n' "$*" >> "$log"
+        # APT 默认允许部分索引沿用旧缓存，严格模式才将此情况视为失败。
+        if [[ "$*" == *'APT::Update::Error-Mode=any'* && "$*" == *' update' ]]; then return 100; fi
+    }
+    reboot_required_state() { echo 不需要; }
+    if update_system_packages <<< y >/dev/null 2>&1; then fail "部分索引下载失败仍继续升级"; fi
+    assert_file_contains "$log" 'APT::Update::Error-Mode=any.* update$'
+    assert_file_not_contains "$log" ' upgrade | autoremove '
+}
+
+test_show_system_changes_does_not_initialize_store() {
+    VPSBOX_STATE_DIR="$TEST_TMP/menu-missing"
+    CHANGE_MANIFEST="$VPSBOX_STATE_DIR/changes.env"
+    CHANGE_BACKUP_DIR="$VPSBOX_STATE_DIR/backups"
+    clear() { :; }
+    system_changes_menu <<< 0 >/dev/null
+    show_vpsbox_changes >/dev/null
+    [ ! -e "$VPSBOX_STATE_DIR" ] || fail "只读查看不能创建清单目录"
+    reset_change_store menu-existing
+    printf 'APPLIED_BBR_CONF=1\n' > "$CHANGE_MANIFEST"
+    chmod() { return 1; }
+    assert_eq applied "$(system_change_state bbr)"
+}
+
+test_invalid_manifest_blocks_restore_and_uninstall_prompt() {
+    local invalid
+    reset_change_store menu-error
+    restore_vpsbox_system_change() { echo called > "$TEST_TMP/unsafe-restore"; }
+    for invalid in broken APPLIED_BBR_CONF=bad $'APPLIED_BBR_CONF=1\nAPPLIED_BBR_CONF=1'; do
+        printf '%s\n' "$invalid" > "$CHANGE_MANIFEST"
+        if show_vpsbox_changes >/dev/null 2>&1; then fail "损坏清单不应显示为可用或无记录"; fi
+        if restore_vpsbox_system_changes 1 >/dev/null 2>&1; then fail "损坏清单不能报告恢复成功"; fi
+        if offer_restore_recorded_changes_before_uninstall <<< n >/dev/null 2>&1; then fail "不能跳过损坏清单继续卸载"; fi
+    done
+    [ ! -e "$TEST_TMP/unsafe-restore" ]
+}
+
+test_garbage_cleanup_aggregates_failures() {
+    local stage output="$TEST_TMP/cleanup.out"
+    cleanup_preview() { echo preview; }
+    apt-get() { [ "$stage" != apt ]; }
+    dnf() { :; }
+    yum() { :; }
+    apk() { :; }
+    journalctl() { echo journal; [ "$stage" != journal ]; }
+    cleanup_old_temp_files() { [ "$stage" != files ]; }
+    cleanup_old_temp_dirs() { [ "$stage" != dirs ]; }
+    cleanup_orphaned_change_backups() { [ "$stage" != backups ]; }
+    for stage in apt files dirs backups journal; do
+        if cleanup_system_garbage <<< $'YES\nYES' > "$output" 2>&1; then fail "$stage 清理失败不能报告成功"; fi
+        assert_file_contains "$output" '^journal$' "单项失败仍应尝试后续清理"
+        assert_file_not_contains "$output" '垃圾清理完成'
+    done
+    stage=ok
+    cleanup_system_garbage <<< $'YES\nYES' > "$output" 2>&1
+    assert_file_contains "$output" '垃圾清理完成'
+}
+
+test_temp_cleanup_reports_find_failures() {
+    find() { return 1; }
+    rm() { return 1; }
+    if cleanup_old_temp_files /tmp; then fail "文件扫描失败不得返回成功"; fi
+    if cleanup_old_temp_dirs /tmp; then fail "目录扫描失败不得返回成功"; fi
 }
 
 test_debian_update_stops_after_first_failure() {
@@ -572,6 +642,170 @@ test_installed_chrony_config_drift_skips_package_manager() {
         assert_file_contains "$log" '^write$' "配置漂移仍应进入配置修复路径"
         assert_no_forbidden "已安装 chrony 的配置漂移路径调用了包管理器"
     )
+}
+
+setup_ntp_restore_case() {
+    reset_change_store "$1"
+    NTP_TEST_CONF="$TEST_TMP/$1/chrony.conf"
+    CHRONY_SOURCE_FILE="$TEST_TMP/$1/chrony.sources"
+    printf '# original\n' > "$NTP_TEST_CONF"
+    detect_os() { OS=debian; }
+    is_systemd() { return 0; }
+    chrony_conf_path() { echo "$NTP_TEST_CONF"; }
+    ntp_package_installed() { [ "$1" = chrony ]; }
+    systemd_unit_exists() { [ "$1" = chrony.service ]; }
+    apt_get_bounded() { return 1; }
+    show_ntp_runtime_details() { :; }
+    show_chrony_permission_hint() { :; }
+    sleep() { :; }
+    NTP_TEST_ACTIVE=1
+    NTP_TEST_FAULT=""
+    systemctl() {
+        case "$*" in
+            'is-active --quiet chrony') [ "$NTP_TEST_ACTIVE" = 1 ] ;;
+            'is-active chrony')
+                if [ "$NTP_TEST_ACTIVE" = 1 ] && [ "$NTP_TEST_FAULT" != inactive ]; then
+                    echo active
+                else
+                    echo inactive
+                    return 3
+                fi ;;
+            'is-enabled chrony') echo enabled ;;
+            'is-enabled --quiet chrony'|'enable chrony') return 0 ;;
+            'stop chrony') [ "$NTP_TEST_FAULT" != stop ] || return 1; NTP_TEST_ACTIVE=0 ;;
+            'enable --now chrony'|'start chrony')
+                [ "$NTP_TEST_FAULT" != start ] || return 1
+                NTP_TEST_ACTIVE=1 ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+test_ntp_manual_restore_supersedes_failed_retry() {
+    local snapshot
+    setup_ntp_restore_case ntp-retry
+    enable_ntp_sync >/dev/null
+    printf '# drift\n' > "$NTP_TEST_CONF"
+    NTP_TEST_FAULT=start
+    if enable_ntp_sync >/dev/null 2>&1; then fail "chrony 无法重启时不能报告成功"; fi
+    snapshot="$ACTIVE_NTP_SNAPSHOT"
+    [ -d "$snapshot" ]
+    NTP_TEST_FAULT=""
+    restore_vpsbox_system_changes 1 >/dev/null
+    assert_eq '# original' "$(cat "$NTP_TEST_CONF")"
+    rollback_active_ntp_operation
+    assert_eq '# original' "$(cat "$NTP_TEST_CONF")" "退出清理不得重放失效快照"
+    [ ! -e "$snapshot" ]
+}
+
+test_ntp_restore_checks_running_service_before_clearing() {
+    setup_ntp_restore_case ntp-readback
+    enable_ntp_sync >/dev/null
+    NTP_TEST_FAULT=inactive
+    if restore_ntp_system_change >/dev/null 2>&1; then fail "chrony 启动后退出必须保留记录"; fi
+    assert_eq applied "$(change_restore_state NTP_CONF)"
+    NTP_TEST_FAULT=""
+    restore_ntp_system_change
+    assert_eq none "$(change_restore_state NTP_CONF)"
+}
+
+test_fail2ban_restore_checks_service_before_clearing() {
+    reset_change_store fail2ban-readback
+    FAIL2BAN_VPSBOX_SSHD_CONF="$TEST_TMP/fail2ban-readback/sshd.local"
+    printf '%s\n' BACKUP_FAIL2BAN_SSHD=absent APPLIED_FAIL2BAN_SSHD=1 \
+        FAIL2BAN_ACTIVE=active FAIL2BAN_ENABLED=enabled > "$CHANGE_MANIFEST"
+    fail2ban_installed() { return 0; }
+    fail2ban-client() { :; }
+    detect_os() { OS=debian; }
+    is_systemd() { return 0; }
+    systemctl() {
+        case "$1" in
+            is-enabled) echo enabled ;;
+            is-active) echo inactive; return 3 ;;
+            *) return 0 ;;
+        esac
+    }
+    if restore_fail2ban_system_change >/dev/null 2>&1; then fail "Fail2ban 重启后退出必须保留记录"; fi
+    assert_eq applied "$(change_restore_state FAIL2BAN_SSHD)"
+}
+
+test_dns_restore_fails_on_inaccessible_store() {
+    reset_change_store dns-store
+    RESOLV_CONF="$TEST_TMP/dns-store/resolv.conf"
+    printf '%s\n' BACKUP_DNS_RESOLV=absent APPLIED_DNS_RESOLV=1 > "$CHANGE_MANIFEST"
+    echo managed > "$RESOLV_CONF"
+    chmod() { return 1; }
+    if restore_vpsbox_system_change dns >/dev/null 2>&1; then fail "清单不可用时不得报告恢复成功"; fi
+    assert_eq managed "$(cat "$RESOLV_CONF")"
+    assert_eq applied "$(system_change_state dns)"
+}
+
+test_ntp_stop_failure_preserves_restore_record() {
+    setup_ntp_restore_case ntp-stop
+    enable_ntp_sync >/dev/null
+    printf '# running\n' > "$NTP_TEST_CONF"
+    NTP_TEST_FAULT=stop
+    if restore_ntp_system_change >/dev/null 2>&1; then fail "chrony 停止失败不能报告恢复成功"; fi
+    assert_eq '# running' "$(cat "$NTP_TEST_CONF")"
+    assert_eq applied "$(change_restore_state NTP_CONF)"
+    NTP_TEST_FAULT=""
+    restore_ntp_system_change
+    assert_eq '# original' "$(cat "$NTP_TEST_CONF")"
+}
+
+test_ntp_preparation_preserves_untracked_files() {
+    local key
+    for key in NTP_CONF NTP_SOURCES; do
+        setup_ntp_restore_case "orphan-$key"
+        printf previous > "$CHANGE_BACKUP_DIR/$key"
+        if enable_ntp_sync >/dev/null 2>&1; then fail "已有未登记的 $key 备份"; fi
+        assert_eq previous "$(cat "$CHANGE_BACKUP_DIR/$key")" "不得删除未登记的 $key"
+        assert_empty_file "$CHANGE_MANIFEST"
+    done
+}
+
+test_bbr_preparation_preserves_untracked_file() {
+    reset_change_store orphan-bbr
+    BBR_CONF="$TEST_TMP/orphan-bbr/bbr.conf"
+    modprobe() { :; }
+    sysctl() { echo cubic; }
+    printf previous > "$CHANGE_BACKUP_DIR/BBR_CONF"
+    if enable_bbr_fq >/dev/null 2>&1; then fail "已有未登记的 BBR 备份"; fi
+    assert_eq previous "$(cat "$CHANGE_BACKUP_DIR/BBR_CONF")"
+}
+
+test_tcp_buffer_preparation_preserves_untracked_file() {
+    setup_tcp_buffer_case orphan
+    ensure_change_store
+    printf previous > "$CHANGE_BACKUP_DIR/TCP_BUFFER_CONF"
+    if apply_tcp_buffer_tier 1 <<< y >/dev/null 2>&1; then fail "已有未登记的 TCP 备份"; fi
+    assert_eq previous "$(cat "$CHANGE_BACKUP_DIR/TCP_BUFFER_CONF")"
+}
+
+test_bbr_unreadable_baseline_prevents_writes() {
+    reset_change_store bbr-unreadable
+    BBR_CONF="$TEST_TMP/bbr-unreadable/bbr.conf"
+    modprobe() { :; }
+    sysctl() {
+        [ "$1" = -n ] || echo "$*" >> "$TEST_TMP/sysctl-writes"
+        return 1
+    }
+    if enable_bbr_fq >/dev/null 2>&1; then fail "BBR 原值不可读时不能应用"; fi
+    [ ! -e "$TEST_TMP/sysctl-writes" ] || fail "原值未知时不得尝试修改运行参数"
+    assert_empty_file "$CHANGE_MANIFEST"
+}
+
+test_bbr_restore_requires_known_and_verified_values() {
+    reset_change_store bbr-unknown
+    BBR_CONF="$TEST_TMP/bbr-unknown/bbr.conf"
+    printf managed > "$BBR_CONF"
+    printf '%s\n' BACKUP_BBR_CONF=absent APPLIED_BBR_CONF=1 BBR_CC=unknown BBR_FQ=fq_codel > "$CHANGE_MANIFEST"
+    sysctl() { :; }
+    if restore_bbr_system_change >/dev/null 2>&1; then fail "旧记录中原值未知不得报告恢复成功"; fi
+    assert_eq managed "$(cat "$BBR_CONF")"
+    manifest_set BBR_CC cubic
+    if restore_bbr_system_change >/dev/null 2>&1; then fail "读回参数不符必须保留恢复记录"; fi
+    assert_eq applied "$(change_restore_state BBR_CONF)"
 }
 
 test_enable_ntp_healthy_is_noop() {
@@ -1556,6 +1790,62 @@ test_tcp_buffer_restore_rejects_invalid_metadata_before_mutation() {
     )
 }
 
+setup_journal_case() {
+    reset_change_store "$1"
+    JOURNALD_VPSBOX_CONF="$TEST_TMP/$1/journald.conf.d/99-vpsbox.conf"
+    is_systemd() { return 0; }
+    journalctl() { :; }
+    systemd-analyze() {
+        printf '[Journal]\nStorage = persistent\n'
+        if [ -f "$JOURNALD_VPSBOX_CONF" ]; then cat "$JOURNALD_VPSBOX_CONF"; fi
+    }
+    JOURNAL_TEST_RESTARTS=0
+    systemctl() {
+        if [ "$1" = restart ]; then
+            JOURNAL_TEST_RESTARTS=$((JOURNAL_TEST_RESTARTS + 1))
+            [ "$JOURNAL_TEST_RESTARTS" -gt 1 ]
+        fi
+    }
+}
+
+test_journal_rollback_cancels_only_new_tracking() {
+    setup_journal_case journal-rollback
+    if limit_systemd_journal </dev/null >/dev/null 2>&1; then fail "首次重启失败"; fi
+    assert_eq 2 "$JOURNAL_TEST_RESTARTS"
+    assert_eq none "$(change_restore_state JOURNALD_CONF)"
+    assert_empty_file "$CHANGE_MANIFEST"
+    echo original > "$JOURNALD_VPSBOX_CONF"
+    limit_systemd_journal </dev/null >/dev/null
+    echo drift > "$JOURNALD_VPSBOX_CONF"
+    JOURNAL_TEST_RESTARTS=0
+    if limit_systemd_journal </dev/null >/dev/null 2>&1; then fail "重试失败"; fi
+    assert_eq drift "$(cat "$JOURNALD_VPSBOX_CONF")"
+    assert_eq applied "$(change_restore_state JOURNALD_CONF)"
+    assert_eq original "$(cat "$CHANGE_BACKUP_DIR/JOURNALD_CONF")"
+}
+
+test_journal_pending_blocks_healthy_fast_path() {
+    setup_journal_case journal-pending
+    begin_change_transaction JOURNALD_CONF
+    journald_limit_state() { echo 已配置; }
+    if limit_systemd_journal </dev/null >/dev/null 2>&1; then fail "不能忽略尚未完成的日志恢复事务"; fi
+}
+
+test_journal_effective_settings_respect_whitespace_and_storage() {
+    setup_journal_case journal-values
+    systemd-analyze() {
+        printf '%s\n' '[Journal]' 'Storage=persistent' SystemMaxUse=500M SystemMaxFileSize=50M \
+            ' SystemMaxUse = 900M  ' '[Other]' SystemMaxUse=500M
+    }
+    assert_eq 900M "$(journald_conf_value SystemMaxUse)"
+    assert_eq 未配置 "$(journald_limit_state)"
+    systemd-analyze() { printf '%s\n' '[Journal]' 'Storage = volatile' SystemMaxUse=500M SystemMaxFileSize=50M; }
+    [ "$(journald_limit_state)" != 已配置 ] || fail "内存日志不受 SystemMaxUse 限制"
+    if limit_systemd_journal </dev/null >/dev/null 2>&1; then fail "不得误报持久化限制成功"; fi
+    assert_eq 0 "$JOURNAL_TEST_RESTARTS"
+    assert_empty_file "$CHANGE_MANIFEST"
+}
+
 test_journald_healthy_is_noop() {
     (
         local log="$TEST_TMP/journald-healthy.log"
@@ -1591,7 +1881,7 @@ test_journald_fallback_prefers_managed_dropin() {
                 [ "${2:-}" = -E ] &&
                 [ "${4:-}" = /etc/systemd/journald.conf ] &&
                 [ "${5:-}" = "$JOURNALD_VPSBOX_CONF" ] || return 42
-            printf '%s\n' 'SystemMaxUse=100M' 'SystemMaxUse=500M'
+            printf '%s\n' '[Journal]' 'SystemMaxUse=100M' '[Journal]' 'SystemMaxUse=500M'
         }
 
         value="$(journald_conf_value SystemMaxUse)" ||
@@ -1601,6 +1891,11 @@ test_journald_fallback_prefers_managed_dropin() {
 }
 
 test_journald_apply_and_failed_restart_restore_previous_config() {
+    reset_change_store journal-apply
+    systemd-analyze() {
+        printf '[Journal]\nStorage=persistent\n'
+        if [ -f "$JOURNALD_VPSBOX_CONF" ]; then cat "$JOURNALD_VPSBOX_CONF"; fi
+    }
     (
         journalctl() {
             printf '%s\n' 'Archived and active journals take up 48.0M in the file system.'
@@ -1630,7 +1925,6 @@ test_journald_apply_and_failed_restart_restore_previous_config() {
         JOURNALD_VPSBOX_CONF="$case_dir/99-vpsbox.conf"
         is_systemd() { return 0; }
         journalctl() { return 0; }
-        systemd-analyze() { cat "$JOURNALD_VPSBOX_CONF" 2>/dev/null; }
         backup_change_file_once() { printf '%s\n' backup >> "$log"; }
         begin_change_transaction() { printf '%s\n' begin >> "$log"; }
         systemctl() {
@@ -1656,7 +1950,6 @@ test_journald_apply_and_failed_restart_restore_previous_config() {
         JOURNALD_VPSBOX_CONF="$case_dir/99-vpsbox.conf"
         is_systemd() { return 0; }
         journalctl() { printf 'journalctl:%s\n' "$*" >> "$log"; }
-        systemd-analyze() { cat "$JOURNALD_VPSBOX_CONF" 2>/dev/null; }
         backup_change_file_once() { :; }
         begin_change_transaction() { :; }
         systemctl() { return 0; }
@@ -1678,7 +1971,6 @@ test_journald_apply_and_failed_restart_restore_previous_config() {
         printf '%s\n' old-journald-config > "$JOURNALD_VPSBOX_CONF"
         is_systemd() { return 0; }
         journalctl() { return 0; }
-        systemd-analyze() { cat "$JOURNALD_VPSBOX_CONF" 2>/dev/null; }
         backup_change_file_once() { :; }
         begin_change_transaction() { :; }
         systemctl() {
@@ -1746,6 +2038,79 @@ test_ssh_snapshot_root_and_transaction_names_are_restricted() {
             fail "不得接受旧 restore.* 快照名称"
         fi
     )
+}
+
+test_ssh_rollback_reverts_only_new_fail2ban_tracking() {
+    local prior
+    for prior in none applied; do
+        reset_change_store "ssh-fail2ban-$prior"
+        FAIL2BAN_CONFIG_DIR="$TEST_TMP/ssh-fail2ban-$prior/jail.d"
+        FAIL2BAN_VPSBOX_SSHD_CONF="$FAIL2BAN_CONFIG_DIR/sshd.local"
+        ACTIVE_SSH_TRANSACTION_DIR="$TEST_TMP/ssh-fail2ban-$prior/snapshot"
+        ACTIVE_SSH_TRANSACTION_HAS_PORT_CHANGE=1
+        if [ "$prior" = applied ]; then
+            printf '%s\n' BACKUP_FAIL2BAN_SSHD=file APPLIED_FAIL2BAN_SSHD=1 \
+                FAIL2BAN_ACTIVE=inactive FAIL2BAN_ENABLED=disabled > "$CHANGE_MANIFEST"
+            echo original > "$CHANGE_BACKUP_DIR/FAIL2BAN_SSHD"
+        fi
+        fail2ban_installed() { return 0; }
+        ensure_fail2ban_nftables_dependency() { :; }
+        fail2ban_sshd_configuration_healthy() { return 1; }
+        fail2ban_service_state() { echo 运行中; }
+        fail2ban_service_is_enabled() { return 0; }
+        ssh_effective_ports_csv() { echo 2222; }
+        is_systemd() { return 0; }
+        systemctl() { :; }
+        fail2ban-client() { :; }
+        fail2ban_sshd_state() { echo 已启用; }
+        fail2ban_sshd_uses_only_nftables() { :; }
+        verify_fail2ban_real_ban_advisory() { :; }
+        prune_fail2ban_sshd_backups() { :; }
+        restore_ssh_runtime_snapshot() { :; }
+        restore_ssh_fail2ban_snapshot() { rm -f -- "$FAIL2BAN_VPSBOX_SSHD_CONF"; }
+        firewall_runtime_enabled() { return 0; }
+        ssh_firewall_sync_current_safe_ports() { return 1; }
+        remove_ssh_restore_snapshot() { :; }
+
+        sync_fail2ban_sshd_port >/dev/null
+        [ -f "$FAIL2BAN_VPSBOX_SSHD_CONF" ]
+        if rollback_active_ssh_transaction; then fail "防火墙尚未恢复时应允许重试"; fi
+        ssh_firewall_sync_current_safe_ports() { :; }
+        rollback_active_ssh_transaction
+        assert_eq "$prior" "$(change_restore_state FAIL2BAN_SSHD)"
+        if [ "$prior" = none ]; then
+            assert_empty_file "$CHANGE_MANIFEST"
+        else
+            assert_eq original "$(cat "$CHANGE_BACKUP_DIR/FAIL2BAN_SSHD")"
+            assert_eq inactive "$(manifest_value FAIL2BAN_ACTIVE)"
+        fi
+    done
+}
+
+test_pending_ssh_blocks_independent_fail2ban_operations() {
+    reset_change_store ssh-busy
+    ACTIVE_SSH_TRANSACTION_DIR="$TEST_TMP/ssh-busy/snapshot"
+    FAIL2BAN_VPSBOX_SSHD_CONF="$TEST_TMP/ssh-busy/sshd.local"
+    printf '%s\n' BACKUP_FAIL2BAN_SSHD=absent APPLIED_FAIL2BAN_SSHD=1 \
+        FAIL2BAN_ACTIVE=inactive FAIL2BAN_ENABLED=disabled > "$CHANGE_MANIFEST"
+    echo managed > "$FAIL2BAN_VPSBOX_SSHD_CONF"
+    detect_os() { :; }
+    fail2ban_installed() { return 1; }
+    fail2ban_sshd_configuration_healthy() { return 0; }
+    ensure_fail2ban_nftables_dependency() { :; }
+    if restore_fail2ban_system_change >/dev/null 2>&1; then fail "SSH 尚未回滚不得独立恢复"; fi
+    [ -f "$FAIL2BAN_VPSBOX_SSHD_CONF" ]
+    if install_fail2ban >/dev/null 2>&1; then fail "SSH 尚未回滚不得独立安装"; fi
+}
+
+test_pending_fail2ban_cannot_report_healthy() {
+    reset_change_store fail2ban-pending
+    begin_change_transaction FAIL2BAN_SSHD
+    detect_os() { :; }
+    fail2ban_sshd_configuration_healthy() { return 0; }
+    ensure_fail2ban_nftables_dependency() { :; }
+    if install_fail2ban >/dev/null 2>&1; then fail "不能跳过尚未完成且缺少备份的安装事务"; fi
+    assert_eq pending "$(change_restore_state FAIL2BAN_SSHD)"
 }
 
 test_ssh_port_transaction_stage_order_and_rollback() {
@@ -1978,6 +2343,59 @@ test_successful_ssh_transaction_uses_only_runtime_snapshot() {
             "成功后必须清除端口变更标记"
         assert_no_forbidden "SSH 成功路径仍调用了旧持久备份接口"
     )
+}
+
+test_dns_rewrite_requires_first_backup() {
+    reset_change_store dns-lost
+    RESOLV_CONF="$TEST_TMP/dns-lost/resolv.conf"
+    echo 'nameserver 192.0.2.1' > "$RESOLV_CONF"
+    verify_dns_resolution() { :; }
+    write_resolv_conf_dns 192.0.2.2 >/dev/null
+    rm -f -- "$CHANGE_BACKUP_DIR/DNS_RESOLV"
+    if write_resolv_conf_dns 192.0.2.3 >/dev/null 2>&1; then fail "首次备份已丢失，不得继续覆盖 DNS"; fi
+    assert_file_contains "$RESOLV_CONF" '^nameserver 192\.0\.2\.2$'
+    assert_eq applied "$(change_restore_state DNS_RESOLV)"
+    manifest_remove BACKUP_DNS_RESOLV
+    if write_resolv_conf_dns 192.0.2.3 >/dev/null 2>&1; then fail "不得把当前 DNS 当成原始备份"; fi
+    [ ! -e "$CHANGE_BACKUP_DIR/DNS_RESOLV" ]
+}
+
+setup_resolved_health_case() {
+    reset_change_store "$1"
+    RESOLV_CONF="$TEST_TMP/$1/resolv.conf"
+    RESOLVED_VPSBOX_CONF="$TEST_TMP/$1/resolved.d/dns.conf"
+    ln -s ../systemd/resolve/stub-resolv.conf "$RESOLV_CONF"
+    DNS_TEST_RESTARTS=0
+    DNS_TEST_LIST=1
+    DNS_TEST_INACTIVE=0
+    systemctl() {
+        case "$1" in
+            list-unit-files) [ "$DNS_TEST_LIST" = 1 ] || return 1; echo 'systemd-resolved.service enabled' ;;
+            restart) DNS_TEST_RESTARTS=$((DNS_TEST_RESTARTS+1)) ;;
+            is-active) [ "$DNS_TEST_INACTIVE" = 0 ] || [ "$DNS_TEST_RESTARTS" -ge 2 ] ;;
+            *) return 1 ;;
+        esac
+    }
+    resolvectl() { :; }
+    verify_dns_resolution() { :; }
+}
+
+test_resolved_inactive_after_restart_is_rolled_back() {
+    setup_resolved_health_case resolved-inactive
+    DNS_TEST_INACTIVE=1
+    if write_systemd_resolved_dns 192.0.2.2 >/dev/null 2>&1; then fail "重启后服务未运行不能提交"; fi
+    assert_eq 2 "$DNS_TEST_RESTARTS"
+    assert_eq none "$(change_restore_state DNS_RESOLVED)"
+    [ ! -e "$RESOLVED_VPSBOX_CONF" ]
+}
+
+test_resolved_restore_does_not_depend_on_unit_listing() {
+    setup_resolved_health_case resolved-list
+    write_systemd_resolved_dns 192.0.2.2 >/dev/null
+    DNS_TEST_LIST=0
+    restore_dns_system_change
+    assert_eq 2 "$DNS_TEST_RESTARTS" "恢复已记录的 resolved 配置必须重新加载服务"
+    assert_eq none "$(change_restore_state DNS_RESOLVED)"
 }
 
 test_absent_resolv_conf_is_created_successfully() {
@@ -3732,7 +4150,13 @@ test_fail2ban_restore_accepts_complete_service_metadata() {
         fail2ban-client() { printf 'client:%s\n' "$*" >> "$log"; }
         is_systemd() { return 0; }
         resolv_conf_managed_by_systemd_resolved() { return 1; }
-        systemctl() { printf 'systemctl:%s\n' "$*" >> "$log"; }
+        systemctl() {
+            printf 'systemctl:%s\n' "$*" >> "$log"
+            case "$1" in
+                is-enabled) echo enabled ;;
+                is-active) echo active ;;
+            esac
+        }
         clear_change_tracking() { return 0; }
         manifest_remove() { return 0; }
 
@@ -3911,7 +4335,7 @@ main() {
         set_main_ssh_port_directives
         apply_ssh_port_change
         enable_ntp_sync
-        ntp_unit_state_matches
+        systemd_unit_state_matches
         repair_ntp_service_state
         limit_systemd_journal
         change_system_hostname
@@ -3944,6 +4368,11 @@ main() {
         test_orphan_cleanup_removes_only_unreferenced_old_backup
         test_ntp_rejects_dangling_config_before_tracking_or_install
         test_atomic_snapshot_restore_move_failure_preserves_target
+        test_apt_update_rejects_partial_index_failure
+        test_show_system_changes_does_not_initialize_store
+        test_invalid_manifest_blocks_restore_and_uninstall_prompt
+        test_garbage_cleanup_aggregates_failures
+        test_temp_cleanup_reports_find_failures
         test_debian_update_stops_after_first_failure
         test_debian_update_defaults_to_yes_and_uses_upgrade_timeout
         test_system_update_can_still_be_cancelled
@@ -3954,6 +4383,16 @@ main() {
         test_chrony_vpsbox_marker_validation
         test_chrony_sourcedir_inside_managed_block_is_not_external
         test_installed_chrony_config_drift_skips_package_manager
+        test_ntp_manual_restore_supersedes_failed_retry
+        test_ntp_restore_checks_running_service_before_clearing
+        test_fail2ban_restore_checks_service_before_clearing
+        test_dns_restore_fails_on_inaccessible_store
+        test_ntp_stop_failure_preserves_restore_record
+        test_ntp_preparation_preserves_untracked_files
+        test_bbr_preparation_preserves_untracked_file
+        test_tcp_buffer_preparation_preserves_untracked_file
+        test_bbr_unreadable_baseline_prevents_writes
+        test_bbr_restore_requires_known_and_verified_values
         test_enable_ntp_healthy_is_noop
         test_enable_ntp_rejects_incomplete_existing_metadata_before_backup
         test_ntp_unsynchronized_status_is_nonfatal
@@ -3976,15 +4415,24 @@ main() {
         test_tcp_buffer_failures_restore_runtime_or_keep_pending_record
         test_tcp_buffer_publish_failure_preserves_existing_file
         test_tcp_buffer_restore_rejects_invalid_metadata_before_mutation
+        test_journal_rollback_cancels_only_new_tracking
+        test_journal_pending_blocks_healthy_fast_path
+        test_journal_effective_settings_respect_whitespace_and_storage
         test_journald_healthy_is_noop
         test_journald_fallback_prefers_managed_dropin
         test_journald_apply_and_failed_restart_restore_previous_config
         test_ssh_snapshot_root_and_transaction_names_are_restricted
+        test_ssh_rollback_reverts_only_new_fail2ban_tracking
+        test_pending_ssh_blocks_independent_fail2ban_operations
+        test_pending_fail2ban_cannot_report_healthy
         test_ssh_port_transaction_stage_order_and_rollback
         test_ssh_port_conflicting_main_and_dropin_converge_to_main
         test_runtime_cleanup_rolls_back_active_ssh_transaction
         test_finished_ssh_firewall_is_resynced_during_rollback
         test_successful_ssh_transaction_uses_only_runtime_snapshot
+        test_dns_rewrite_requires_first_backup
+        test_resolved_inactive_after_restart_is_rolled_back
+        test_resolved_restore_does_not_depend_on_unit_listing
         test_absent_resolv_conf_is_created_successfully
         test_resolv_conf_ipv4_replacement_preserves_ipv6_and_other_lines
         test_identical_resolv_conf_is_side_effect_free
