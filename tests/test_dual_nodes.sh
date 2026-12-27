@@ -128,6 +128,8 @@ set_node_paths() {
     SS_URI_FILE="$CONFIG_DIR/vpsbox-ss-uri.txt"
     VLESS_URI_FILE="$CONFIG_DIR/vpsbox-vless-uri.txt"
     VPSBOX_STATE_DIR="$CONFIG_DIR/vpsbox-state"
+    # shellcheck disable=SC2034 # 一键检测只读取本用例的系统改动记录。
+    CHANGE_MANIFEST="$VPSBOX_STATE_DIR/changes.env"
     NODE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/node-transaction"
     NODE_TRANSACTION_BACKUP="$NODE_TRANSACTION_DIR/backup"
     # shellcheck disable=SC2034 # 被被测的节点事务函数动态读取。
@@ -553,7 +555,7 @@ test_vless_ipv6_creation_preserves_sibling_and_requires_ipv6_tcp() {
         [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '成功后应提交并清理事务'
         verify_all_node_runtime
         self_check_node_stack > "$CONFIG_DIR/check-ready.out"
-        assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*VLESS Reality 节点.*IPv6 TCP 监听正常'
+        assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*VLESS Reality 节点.*\[2001:db8::10\]:20002 / IPv6 TCP 监听正常'
         ipv6_test_ready=0
         if verify_all_node_runtime; then fail 'IPv4 监听不能代替 IPv6 VLESS 监听'; fi
         self_check_node_stack > "$CONFIG_DIR/check-ipv4-only.out"

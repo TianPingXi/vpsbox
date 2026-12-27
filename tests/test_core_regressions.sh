@@ -1862,7 +1862,296 @@ test_ipv6_summary_states() {
     )
 }
 
+test_self_check_missing_measurements_do_not_pass() {
+    local out="$TEST_TMP/measurements.out"
+    CHANGE_MANIFEST="$TEST_TMP/measurements.env"
+    CMD_PATH="$TEST_TMP"
+    INSTALL_METADATA_FILE="$TEST_TMP/no-metadata"
+    uptime() { return 1; }
+    date() { return 0; }
+    ntp_sync_state() { echo 已同步; }
+    journald_limit_state() { echo 不支持; }
+    journalctl() { echo 'partial value'; return 1; }
+    reboot_required_state() { echo 不需要; }
+
+    { self_check_system_basics; self_check_maintenance; } > "$out" ||
+        fail "可选数据读取失败时仍应生成报告"
+    assert_file_contains "$out" 'WARN.*vpsbox 命令'
+    assert_file_contains "$out" 'WARN.*运行时间.*无法检测'
+    assert_file_contains "$out" 'WARN.*系统时间.*无法检测'
+    assert_file_contains "$out" 'WARN.*日志占用.*无法检测'
+    assert_file_not_contains "$out" 'partial value|OK.*(运行时间|系统时间|日志占用)'
+    assert_file_contains "$out" 'OK.*NTP 同步.*已同步'
+}
+
+setup_self_check_node_probe() {
+    node_core_artifacts_present() { return 0; }
+    require_valid_node_state_if_present() { :; }
+    singbox_installed() { return 0; }
+    singbox_version() { return 1; }
+    # shellcheck disable=SC2034 # 被测函数动态读取版本提示，不访问上游。
+    singbox_version_advice() { SINGBOX_NOTICE_LEVEL=INFO; SINGBOX_NOTICE=mock; }
+    egress_policy_summary() { echo 已关闭; }
+    ip_outbound_policy_summary() { echo 默认; }
+    protocol_node_status() { [ "$1" = vless ] && echo normal || echo absent; }
+    load_protocol_state() { DOMAIN=2001:db8::10; PORT=443; REALITY_SERVER_NAME=example.org; }
+    ss() { return 1; }
+    node_uri_cache_status() { echo stale; }
+    node_uri_artifacts_present() { return 1; }
+    service_status_short() { echo 运行中; }
+    check_active_node_config() { :; }
+}
+
+test_self_check_distinguishes_listener_query_failure() {
+    local out="$TEST_TMP/listener-failure.out"
+    setup_self_check_node_probe
+    self_check_node_stack > "$out"
+    assert_file_contains "$out" 'WARN.*sing-box[[:space:]]+[|].*版本.*无法'
+    assert_file_contains "$out" 'WARN.*VLESS Reality 节点.*\[2001:db8::10\]:443.*无法.*监听'
+    assert_file_not_contains "$out" '未监听|未完整监听'
+    ss() { :; }
+    self_check_node_stack > "$out"
+    assert_file_contains "$out" 'FAIL.*VLESS Reality 节点.*\[2001:db8::10\]:443.*IPv6 TCP 未监听'
+    protocol_node_status() { [ "$1" = ss ] && echo normal || echo absent; }
+    load_protocol_state() { DOMAIN=ss.example.org; PORT=443; }
+    ss() {
+        [ "$*" = '-H -ltn' ] || return 1
+        echo 'LISTEN 0 1024 *:443 *:*'
+    }
+    self_check_node_stack > "$out"
+    assert_file_contains "$out" 'WARN.*Shadowsocks 节点.*无法.*监听'
+}
+
+test_self_check_node_read_error_is_not_absence() {
+    local out="$TEST_TMP/node-read-error.out"
+    setup_self_check_node_probe
+    load_protocol_state() { return 1; }
+    self_check_node_stack > "$out"
+    assert_file_contains "$out" 'FAIL.*VLESS Reality 节点.*读取'
+    assert_file_not_contains "$out" '节点.*未创建'
+}
+
+test_self_check_rejects_partial_public_ip_and_unreadable_ssh() {
+    local out="$TEST_TMP/self-access.out"
+    FIREWALL_STATE_FILE="$TEST_TMP/no-firewall"
+    public_ipv4() { echo 192.0.2.10; return 1; }
+    ssh_port_state() { echo 未知; }
+    ssh_effective_ports_listening() { return 0; }
+    fail2ban_installed() { return 1; }
+    firewall_control_plane_present() { return 1; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'WARN.*公网 IPv4.*获取失败'
+    assert_file_not_contains "$out" 'OK.*SSH 端口.*未知'
+}
+
+setup_self_check_tuning() {
+    VPSBOX_STATE_DIR="$TEST_TMP/$1"
+    CHANGE_MANIFEST="$VPSBOX_STATE_DIR/changes.env"
+    BBR_CONF="$VPSBOX_STATE_DIR/bbr.conf"
+    TCP_BUFFER_CONF="$VPSBOX_STATE_DIR/tcp.conf"
+    JOURNALD_VPSBOX_CONF="$VPSBOX_STATE_DIR/journal.conf"
+    mkdir -p "$VPSBOX_STATE_DIR"
+    ipv6_summary_state() { echo 已禁用; }
+    journald_limit_state() { echo 未配置; }
+    journal_disk_usage() { echo 12M; }
+    reboot_required_state() { echo 不需要; }
+    sysctl() {
+        case "$*" in
+            '-n net.ipv4.tcp_congestion_control') echo bbr ;;
+            '-n net.core.default_qdisc') echo fq ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+test_self_check_missing_managed_tuning_files() {
+    local out="$TEST_TMP/tuning.out"
+    require_root_permission_semantics || return "$?"
+    setup_self_check_tuning tuning-missing
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'OK.*BBR.*已启用'
+    assert_file_contains "$out" 'OK.*fq.*已启用'
+    assert_file_contains "$out" 'INFO.*TCP 缓冲区.*未配置'
+    [ ! -e "$CHANGE_MANIFEST" ]
+    printf '%s\n' APPLIED_BBR_CONF=1 APPLIED_TCP_BUFFER_CONF=1 APPLIED_JOURNALD_CONF=1 > "$CHANGE_MANIFEST"
+    chmod 600 "$CHANGE_MANIFEST"
+    { self_check_network_tuning; self_check_maintenance; } > "$out"
+    assert_file_contains "$out" 'FAIL.*BBR.*配置.*缺失'
+    assert_file_contains "$out" 'FAIL.*fq.*配置.*缺失'
+    assert_file_contains "$out" 'FAIL.*TCP 缓冲区.*配置.*缺失'
+    assert_file_contains "$out" 'FAIL.*日志限制.*配置.*缺失'
+    assert_eq 3 "$(wc -l < "$CHANGE_MANIFEST")"
+}
+
+test_self_check_tuning_read_errors_are_not_disabled() {
+    local out="$TEST_TMP/tuning-unknown.out"
+    require_root_permission_semantics || return "$?"
+    setup_self_check_tuning tuning-read
+    render_tcp_buffer_config '8388608 8388608 4096,131072,8388608 4096,16384,8388608' > "$TCP_BUFFER_CONF"
+    sysctl() { return 1; }
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'WARN.*BBR.*无法检测'
+    assert_file_contains "$out" 'WARN.*fq.*无法检测'
+    assert_file_contains "$out" 'WARN.*TCP 缓冲区.*无法检测'
+    tcp_buffer_runtime_values() { tcp_buffer_config_values; }
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'WARN.*TCP 缓冲区.*无法检测'
+    tcp_buffer_autotuning_values() { echo '1 1'; }
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'OK.*TCP 缓冲区.*第一档'
+}
+
+test_self_check_tuning_separates_persistence_and_runtime() {
+    local out="$TEST_TMP/tuning-config.out"
+    require_root_permission_semantics || return "$?"
+    setup_self_check_tuning tuning-files
+    echo 'net.core.default_qdisc = fq_codel' > "$BBR_CONF"
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'WARN.*BBR.*模板'
+    assert_file_contains "$out" 'WARN.*fq.*模板'
+    render_bbr_fq_config > "$BBR_CONF"
+    render_tcp_buffer_config '8388608 8388608 4096,131072,8388608 4096,16384,8388608' > "$TCP_BUFFER_CONF"
+    chmod 666 "$BBR_CONF" "$TCP_BUFFER_CONF"
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'FAIL.*BBR.*不安全'
+    assert_file_contains "$out" 'FAIL.*TCP 缓冲区.*不安全'
+    assert_eq 666 "$(stat -c %a "$BBR_CONF")" "检测不能修复权限"
+    chmod 644 "$BBR_CONF"
+    self_check_network_tuning > "$out"
+    assert_file_contains "$out" 'OK.*BBR.*已启用'
+}
+
+test_self_check_ports_fail_closed_before_suggestions() {
+    local out="$TEST_TMP/ports-incomplete.out"
+    local TMPDIR="$TEST_TMP/scan-temp"
+    mkdir -p "$TMPDIR"
+    ss() { echo 'tcp LISTEN 0 128 0.0.0.0:3306 0.0.0.0:* users:(("mysqld",pid=12,fd=3))'; }
+    (
+        sort() { return 1; }
+        self_check_ports_report > "$out"
+    )
+    assert_file_contains "$out" 'WARN.*端口扫描.*未完成'
+    assert_file_not_contains "$out" '入站|出站|^TCP 3306$'
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ] || fail "端口报告失败后必须清理临时文件"
+    self_check_ports_report > "$out"
+    assert_file_contains "$out" '^TCP 3306$'
+    assert_file_contains "$out" '按需'
+    assert_file_not_contains "$out" '需要安全组放行|^ALL$'
+}
+
+test_self_check_firewall_distinguishes_detection_and_drift() {
+    local out="$TEST_TMP/fw-detect.out"
+    RUNTIME_DIR="$TEST_TMP/fw-check"
+    FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+    FIREWALL_STATE_FILE="$RUNTIME_DIR/firewall.env"
+    mkdir -p "$RUNTIME_DIR"
+    echo saved > "$FIREWALL_CONFIG"
+    printf '%s\n' EXTRA_TCP_PORTS= EXTRA_UDP_PORTS= > "$FIREWALL_STATE_FILE"
+    public_ipv4() { return 1; }
+    ssh_port_state() { echo 22; }
+    ssh_effective_ports_listening() { :; }
+    fail2ban_installed() { return 1; }
+    firewall_control_plane_present() { return 0; }
+    firewall_managed_file_is_secure() { return 0; }
+    firewall_state_file_is_secure() { return 0; }
+    firewall_runtime_enabled() { return 0; }
+    firewall_persistence_enabled() { return 0; }
+    firewall_service_active() { return 0; }
+    firewall_detect_allowed_ports() { return 1; }
+    firewall_write_config() { echo changed > "$1"; }
+    nft() { return 1; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'WARN.*防火墙端口.*无法核对'
+    assert_file_not_contains "$out" '配置已过期|请执行防火墙更新'
+    firewall_detect_allowed_ports() { return 0; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'FAIL.*防火墙端口.*配置已过期'
+    printf 'EXTRA_TCP_PORTS=invalid\n' > "$FIREWALL_STATE_FILE"
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'FAIL.*主机防火墙.*状态文件'
+    assert_file_not_contains "$out" 'OK.*主机防火墙'
+}
+
+test_self_check_partial_sshd_config_does_not_pass() {
+    local out="$TEST_TMP/ssh-partial.out"
+    FIREWALL_STATE_FILE="$TEST_TMP/no-ssh-firewall"
+    public_ipv4() { return 1; }
+    fail2ban_installed() { return 1; }
+    firewall_control_plane_present() { return 1; }
+    sshd_effective_config() { echo 'port 22'; return 1; }
+    ssh_listener_on_port() { [ "$1" = 22 ] || [ "$1" = 2222 ]; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'FAIL.*SSH 端口.*无法读取'
+    sshd_effective_config() { printf '%s\n' 'port 22' 'port 2222'; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'OK.*SSH 端口.*22, 2222'
+    ssh_listener_on_port() { [ "$1" = 22 ]; }
+    self_check_access_security > "$out"
+    assert_file_contains "$out" 'FAIL.*SSH 端口.*22, 2222'
+}
+
+test_self_check_timesyncd_fallback_distinguishes_sync_state() {
+    local out="$TEST_TMP/ntp-fallback.out" synced=yes running=1
+    INSTALL_METADATA_FILE="$TEST_TMP/ntp-no-install"
+    is_systemd() { return 0; }
+    chrony_service_name() { echo chrony; }
+    command() {
+        [ "$*" != '-v chronyc' ] || return 1
+        builtin command "$@"
+    }
+    systemctl() {
+        case "$*" in
+            'list-unit-files chrony.service') echo '0 unit files listed.'; return 1 ;;
+            'is-active --quiet systemd-timesyncd') [ "$running" = 1 ] ;;
+            *) return 1 ;;
+        esac
+    }
+    timedatectl() { printf 'NTPSynchronized=%s\n' "$synced"; }
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'OK.*NTP 同步.*已同步.*systemd-timesyncd'
+    synced=no
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'WARN.*NTP 同步.*systemd-timesyncd'
+    timedatectl() { return 1; }
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'WARN.*NTP 同步.*无法确认'
+    running=0
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'INFO.*NTP 同步.*未安装'
+    systemctl() { return 1; }
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'WARN.*NTP 同步.*无法检测'
+}
+
+test_self_check_reports_unfinished_changes_without_writing() {
+    local out="$TEST_TMP/changes-check.out"
+    require_root_permission_semantics || return "$?"
+    setup_self_check_tuning tuning-pending
+    self_check_maintenance > "$out"
+    [ ! -e "$CHANGE_MANIFEST" ]
+    assert_file_not_contains "$out" '系统改动'
+    printf '%s\n' PENDING_BBR_CONF=1 BACKUP_BBR_CONF=absent PENDING_DNS_RESOLVED=1 > "$CHANGE_MANIFEST"
+    chmod 600 "$CHANGE_MANIFEST"
+    self_check_maintenance > "$out"
+    assert_file_contains "$out" 'WARN.*系统改动.*IPv4 DNS.*BBR.*未完成'
+    assert_file_not_contains "$out" 'PENDING_|BACKUP_'
+    assert_eq 3 "$(wc -l < "$CHANGE_MANIFEST")"
+    echo broken >> "$CHANGE_MANIFEST"
+    self_check_maintenance > "$out"
+    assert_file_contains "$out" 'FAIL.*系统改动.*清单'
+    assert_eq broken "$(tail -n 1 "$CHANGE_MANIFEST")"
+}
+
+test_self_check_column_width_in_c_locale() {
+    local LC_ALL=C
+    assert_eq 8 "$(display_width '日志限制')"
+    assert_eq 12 "$(display_width 'SSH 端口检测')"
+}
+
 test_self_check_classifies_and_summarizes_results() {
+    local CHANGE_MANIFEST="$TEST_TMP/self-check-baseline.env"
+    local TCP_BUFFER_CONF="$TEST_TMP/self-check-baseline-tcp.conf"
+
     (
         local first_output="$TEST_TMP/self-check-empty-first.out"
         local second_output="$TEST_TMP/self-check-empty-second.out"
@@ -2090,6 +2379,8 @@ test_self_check_classifies_and_summarizes_results() {
         VPSBOX_STATE_DIR="$TEST_TMP/self-check-damaged-state"
         INSTALL_METADATA_FILE="$VPSBOX_STATE_DIR/install.env"
         change_applied_recorded_readonly() { return 1; }
+        # 此处验证运行参数未生效。文件归属和写权限由独立的 Linux 权限用例覆盖。
+        root_owned_config_file_is_safe_readonly() { [ "$1" = "$BBR_CONF" ]; }
         printf '%s\n' broken > "$JOURNALD_VPSBOX_CONF"
         printf '%s\n' broken > "$BBR_CONF"
         chmod 644 "$JOURNALD_VPSBOX_CONF"
@@ -3963,6 +4254,19 @@ main() {
         test_bbr_fq_summary_preserves_partial_state
         test_journald_limit_state_reports_unsupported_without_systemd
         test_ipv6_summary_states
+        test_self_check_missing_measurements_do_not_pass
+        test_self_check_distinguishes_listener_query_failure
+        test_self_check_node_read_error_is_not_absence
+        test_self_check_rejects_partial_public_ip_and_unreadable_ssh
+        test_self_check_missing_managed_tuning_files
+        test_self_check_tuning_read_errors_are_not_disabled
+        test_self_check_tuning_separates_persistence_and_runtime
+        test_self_check_ports_fail_closed_before_suggestions
+        test_self_check_firewall_distinguishes_detection_and_drift
+        test_self_check_partial_sshd_config_does_not_pass
+        test_self_check_timesyncd_fallback_distinguishes_sync_state
+        test_self_check_reports_unfinished_changes_without_writing
+        test_self_check_column_width_in_c_locale
         test_self_check_classifies_and_summarizes_results
         test_main_menu_update_notice_spacing_and_entries
         test_vpsbox_main_orchestration_and_recovery_short_circuit

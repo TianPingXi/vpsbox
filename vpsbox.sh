@@ -2895,6 +2895,7 @@ collect_listening_sockets() {
 show_ports_security_group() {
     local public_file local_file suggest_file records
     local scope protocol port _addr proc_name proto_upper
+    local public_rows local_rows suggestions failed=0
 
     public_file="$(mktemp)" || {
         err "无法创建端口检测临时文件。"
@@ -2919,54 +2920,40 @@ show_ports_security_group() {
         [ -n "$scope" ] || continue
         proto_upper="${protocol^^}"
         if [ "$scope" = "public" ]; then
-            printf '%-5s %-8s %s\n' "$proto_upper" "$port" "$proc_name" >> "$public_file"
-            printf '%s %s\n' "$proto_upper" "$port" >> "$suggest_file"
+            printf '%-5s %-8s %s\n' "$proto_upper" "$port" "$proc_name" >> "$public_file" || failed=1
+            printf '%s %s\n' "$proto_upper" "$port" >> "$suggest_file" || failed=1
         else
-            printf '%-5s %-8s %s\n' "$proto_upper" "$port" "$proc_name" >> "$local_file"
+            printf '%-5s %-8s %s\n' "$proto_upper" "$port" "$proc_name" >> "$local_file" || failed=1
         fi
+        [ "$failed" -eq 0 ] || break
     done <<< "$records"
+
+    # 先准备完整报告，避免将写入或排序失败误报成没有监听端口。
+    if [ "$failed" -ne 0 ] || ! public_rows="$(sort -u "$public_file")" ||
+        ! local_rows="$(sort -u "$local_file")" ||
+        ! suggestions="$(sort -u -k1,1 -k2,2n "$suggest_file")"; then
+        rm -f -- "$public_file" "$local_file" "$suggest_file"
+        err "整理监听端口失败，已跳过安全组建议。"
+        return 1
+    fi
+    rm -f -- "$public_file" "$local_file" "$suggest_file" || return 1
 
     cat <<EOF
 ========================================
  端口与安全组建议
 ========================================
-公网监听，需要安全组放行：
-EOF
-    if [ -s "$public_file" ]; then
-        sort -u "$public_file"
-    else
-        echo "无"
-    fi
+公网地址或通配地址监听：
+${public_rows:-无}
 
-    cat <<EOF
+本机、非公网监听及系统端口：
+${local_rows:-无}
 
-本机或非公网监听，无需安全组放行：
-EOF
-    if [ -s "$local_file" ]; then
-        sort -u "$local_file"
-    else
-        echo "无"
-    fi
+入站候选端口（仅按需放行，核对服务和来源地址）：
+${suggestions:-无}
 
-    cat <<EOF
-
-建议入站放行：
-EOF
-    if [ -s "$suggest_file" ]; then
-        sort -u -k1,1 -k2,2n "$suggest_file"
-    else
-        echo "无"
-    fi
-
-    cat <<EOF
-ICMP 可选
-
-建议出站：
-ALL
+本机监听不能证明公网可达，也不能推断出站需求。
 ========================================
 EOF
-
-    rm -f "$public_file" "$local_file" "$suggest_file"
 }
 
 # ------------------------------------------------------------------------------
@@ -8480,19 +8467,21 @@ reexec_updated_vpsbox() {
 # ==============================================================================
 bbr_state() {
     local cc
-    cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")"
+    if ! cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" || [ -z "$cc" ]; then
+        echo "无法检测"
+        return 0
+    fi
     [ "$cc" = "bbr" ] && echo "已启用" || echo "未启用"
 }
 
 fq_state() {
     local qdisc
-    qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "")"
-    if [ "$qdisc" = "fq" ]; then
+    if ! qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null)" || [ -z "$qdisc" ]; then
+        echo "无法检测"
+    elif [ "$qdisc" = "fq" ]; then
         echo "已启用"
-    elif [ -n "$qdisc" ]; then
-        echo "未启用（当前：$qdisc）"
     else
-        echo "未启用"
+        echo "未启用（当前：$qdisc）"
     fi
 }
 
@@ -9017,7 +9006,7 @@ chrony_conf_path() {
 }
 
 ntp_sync_state() {
-    local svc
+    local svc units sync
 
     if ! is_systemd; then
         echo "不支持"
@@ -9025,10 +9014,28 @@ ntp_sync_state() {
     fi
 
     svc="$(chrony_service_name)"
-    if ! command -v chronyc >/dev/null 2>&1 &&
-        ! systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -q "^${svc}\\.service"; then
-        echo "未安装"
-        return
+    if ! command -v chronyc >/dev/null 2>&1; then
+        # Debian 13 按名称查询不存在的单元时会输出空表并返回 1。
+        # 没有匹配项时仍要检查 timesyncd，不能直接认定查询失败。
+        units="$(systemctl list-unit-files "${svc}.service" 2>/dev/null)" || {
+            [ "$?" -eq 1 ] || units=""
+        }
+        if ! grep -q "^${svc}\\.service" <<< "$units"; then
+            # Debian 可能只使用 systemd-timesyncd。服务运行不代表系统时钟已同步。
+            if systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+                sync="$(timedatectl show -p NTPSynchronized 2>/dev/null)" || sync=""
+                case "$sync" in
+                    NTPSynchronized=yes) echo "已同步（systemd-timesyncd）" ;;
+                    NTPSynchronized=no) echo "尚未同步（systemd-timesyncd）" ;;
+                    *) echo "systemd-timesyncd 运行中，同步状态无法确认" ;;
+                esac
+            elif [ -z "$units" ]; then
+                echo "无法检测"
+            else
+                echo "未安装"
+            fi
+            return
+        fi
     fi
 
     if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
@@ -10667,7 +10674,7 @@ sshd_effective_value_list() {
     local key="$1"
     local values
 
-    values="$(sshd_effective_values "$key" | awk 'BEGIN { sep = "" } { printf "%s%s", sep, $0; sep = ", " } END { printf "\n" }' || true)"
+    values="$(sshd_effective_values "$key" | awk 'BEGIN { sep = "" } { printf "%s%s", sep, $0; sep = ", " } END { printf "\n" }')" || values=""
     [ -n "$values" ] && printf '%s\n' "$values" || printf '%s\n' "未知"
 }
 
@@ -10833,11 +10840,12 @@ ssh_listener_on_port() {
 }
 
 ssh_effective_ports_listening() {
-    local ports port
+    local ports="${1:-}" port
     local IFS=,
 
-    ports="$(ssh_effective_ports_csv)" || return 1
+    [ -n "$ports" ] || ports="$(ssh_effective_ports_csv)" || return 1
     for port in $ports; do
+        is_valid_port "$port" || return 1
         ssh_listener_on_port "$port" || return 1
     done
 }
@@ -12479,7 +12487,7 @@ tcp_buffer_runtime_matches_values() {
 }
 
 tcp_buffer_summary_state() {
-    local values tier
+    local values tier runtime autotuning
 
     if ! values="$(tcp_buffer_config_values 2>/dev/null)"; then
         if [ -e "$TCP_BUFFER_CONF" ] || [ -L "$TCP_BUFFER_CONF" ]; then
@@ -12493,9 +12501,13 @@ tcp_buffer_summary_state() {
         printf '%s\n' "配置异常"
         return 0
     }
-    if ! tcp_buffer_runtime_matches_values "$values"; then
+    if ! runtime="$(tcp_buffer_runtime_values)"; then
+        printf '%s\n' "无法检测运行参数"
+    elif [ "$runtime" != "$values" ]; then
         printf '%s\n' "第${tier}档配置存在但未生效"
-    elif ! tcp_buffer_autotuning_is_ready; then
+    elif ! autotuning="$(tcp_buffer_autotuning_values)"; then
+        printf '%s\n' "无法检测自动调节状态"
+    elif [ "$autotuning" != "1 1" ]; then
         printf '%s\n' "第${tier}档已配置，自动调节未开启"
     else
         tcp_buffer_tier_description "$tier"
@@ -16839,16 +16851,19 @@ firewall_apply_added_ports() {
 
 firewall_config_matches_expected() {
     local tmp status=0
-    [ -f "$FIREWALL_CONFIG" ] && [ -f "$FIREWALL_STATE_FILE" ] || return 1
-    firewall_load_state || return 1
-    firewall_detect_allowed_ports || return 1
-    tmp="$(mktemp "$RUNTIME_DIR/firewall-check.XXXXXX")" || return 1
-    firewall_write_config "$tmp" || status=1
-    if [ "$status" -eq 0 ] && ! cmp -s "$tmp" "$FIREWALL_CONFIG"; then status=1; fi
-    if [ "$status" -eq 0 ] && ! nft -c -f "$FIREWALL_CONFIG" >/dev/null 2>&1; then status=1; fi
-    if [ "$status" -eq 0 ] && ! firewall_live_config_matches_expected; then status=1; fi
-    rm -f "$tmp"
-    [ "$status" -eq 0 ]
+
+    # 只有 cmp 明确返回差异（1）时才建议更新，采集失败不能证明配置过期。
+    firewall_detect_allowed_ports || return 2
+    tmp="$(mktemp "$RUNTIME_DIR/firewall-check.XXXXXX")" || return 2
+    if ! firewall_write_config "$tmp"; then
+        status=2
+    else
+        cmp -s "$tmp" "$FIREWALL_CONFIG" || status=$?
+    fi
+    rm -f -- "$tmp" || return 2
+    [ "$status" -eq 0 ] || return "$status"
+    nft -c -f "$FIREWALL_CONFIG" >/dev/null 2>&1 &&
+        firewall_live_config_matches_expected || return 3
 }
 
 firewall_file_metadata_is_exact() {
@@ -17319,11 +17334,14 @@ EOF
 display_width() {
     local text="$1"
     local i ch width=0
+    # 按字节扫描并忽略 UTF-8 续字节，避免 C 环境把一个汉字算成三列双宽字符。
+    local LC_ALL=C
 
     for ((i = 0; i < ${#text}; i++)); do
         ch="${text:i:1}"
         case "$ch" in
             [[:ascii:]]) width=$((width + 1)) ;;
+            [$'\x80'-$'\xbf']) continue ;;
             *) width=$((width + 2)) ;;
         esac
     done
@@ -17389,6 +17407,18 @@ resolve_host_ips() {
         awk '!seen[$1]++ { print $1; count++; if (count == 5) exit }'
 }
 
+check_measurement() {
+    local label="$1" value
+    shift
+
+    # 有些命令失败前已经输出部分内容，不能只凭非空输出判定成功。
+    if value="$("$@" 2>/dev/null)" && [ -n "$value" ] && [ "$value" != "无法检测" ]; then
+        check_ok "$label" "$value"
+    else
+        check_warn "$label" "无法检测"
+    fi
+}
+
 self_check_system_basics() {
     local install_metadata installed_version installed_at state
 
@@ -17398,7 +17428,7 @@ self_check_system_basics() {
         check_fail "运行用户" "不是 root"
     fi
 
-    if [ -x "$CMD_PATH" ]; then
+    if [ -f "$CMD_PATH" ] && [ -x "$CMD_PATH" ]; then
         check_ok "vpsbox 命令" "$CMD_PATH"
     else
         check_warn "vpsbox 命令" "未安装到 $CMD_PATH"
@@ -17417,11 +17447,11 @@ self_check_system_basics() {
         check_info "首次安装" "历史未记录"
     fi
 
-    check_ok "运行时间" "$(uptime -p 2>/dev/null || echo "无法检测")"
-    check_ok "系统时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    check_measurement "运行时间" uptime -p
+    check_measurement "系统时间" date '+%Y-%m-%d %H:%M:%S %Z'
     state="$(ntp_sync_state)"
     case "$state" in
-        已同步) check_ok "NTP 同步" "$state" ;;
+        已同步|已同步（*）) check_ok "NTP 同步" "$state" ;;
         未安装|不支持) check_info "NTP 同步" "$state" ;;
         未运行) check_fail "NTP 同步" "$state" ;;
         *) check_warn "NTP 同步" "$state" ;;
@@ -17433,7 +17463,7 @@ self_check_node_stack() {
     local has_node_artifacts="0"
     local node_integrity_failed="0"
     local singbox_available=0
-    local config_state service_state listener_ok listener_fail
+    local config_state service_state listener_ok listener_fail endpoint version
     local detail label node_protocols family protocol protocol_status uri_cache_state
 
     if node_core_artifacts_present; then
@@ -17445,7 +17475,11 @@ self_check_node_stack() {
     fi
     if singbox_installed; then
         singbox_available=1
-        check_ok "sing-box" "$(singbox_version)"
+        if version="$(singbox_version 2>/dev/null)" && [ -n "$version" ] && [ "$version" != "-" ]; then
+            check_ok "sing-box" "$version"
+        else
+            check_warn "sing-box" "已安装，版本无法读取"
+        fi
     elif [ "$has_node_artifacts" = "1" ]; then
         check_fail "sing-box" "未安装，现有节点无法运行"
     else
@@ -17465,14 +17499,26 @@ self_check_node_stack() {
         check_fail "IP 出站策略" "$policy_summary"
     fi
     for protocol in vless ss; do
-        protocol_status="$(protocol_node_status "$protocol" 2>/dev/null || true)"
+        label="$(node_protocol_display_name "$protocol")"
+        protocol_status="$(protocol_node_status "$protocol" 2>/dev/null)" || protocol_status=unknown
         case "$protocol_status" in
             normal|deviated) ;;
-            *) continue ;;
+            absent) continue ;;
+            *)
+                # 整体完整性检查已报告的损坏不重复计数，仍继续检查另一协议。
+                if [ "$node_integrity_failed" != "1" ]; then
+                    check_fail "$label 节点" "无法读取节点状态"
+                    node_integrity_failed=1
+                fi
+                continue ;;
         esac
-        load_protocol_state "$protocol" >/dev/null 2>&1 || continue
+        if ! load_protocol_state "$protocol" >/dev/null 2>&1; then
+            check_fail "$label 节点" "无法读取节点状态"
+            node_integrity_failed=1
+            continue
+        fi
         has_node="1"
-        [ "$protocol" = "vless" ] && label="VLESS Reality" || label="Shadowsocks"
+        endpoint="$(uri_host "${DOMAIN:-未知}"):${PORT:-未知}"
         family=any
         if [ "$protocol" = "vless" ]; then
             node_protocols=tcp
@@ -17489,9 +17535,11 @@ self_check_node_stack() {
             listener_fail="TCP、UDP 未完整监听"
         fi
         if port_listener_ready "$PORT" "$node_protocols" "$family"; then
-            check_ok "$label 节点" "${DOMAIN:-未知}:${PORT:-未知} / $listener_ok"
+            check_ok "$label 节点" "$endpoint / $listener_ok"
+        elif [ "$?" -eq 2 ]; then
+            check_warn "$label 节点" "$endpoint / 无法检测监听状态"
         else
-            check_fail "$label 节点" "${DOMAIN:-未知}:${PORT:-未知} / $listener_fail"
+            check_fail "$label 节点" "$endpoint / $listener_fail"
         fi
         if [ "$protocol_status" = "deviated" ]; then
             check_warn "$label 模板" "已偏离 vpsbox 管理模板"
@@ -17540,17 +17588,17 @@ self_check_node_stack() {
 
 self_check_access_security() {
     local detail ip state
+    local FW_EXTRA_TCP FW_EXTRA_UDP
 
-    ip="$(public_ipv4 || true)"
-    if [ -n "$ip" ] && is_ipv4_address "$ip"; then
+    if ip="$(public_ipv4)" && [ -n "$ip" ] && is_ipv4_address "$ip"; then
         check_ok "公网 IPv4" "$ip"
     else
         check_warn "公网 IPv4" "获取失败"
     fi
 
-    state="$(ssh_port_state || true)"
-    [ -n "$state" ] || state="无法读取"
-    if ssh_effective_ports_listening; then
+    if ! state="$(ssh_port_state)" || [ -z "$state" ] || [ "$state" = 未知 ]; then
+        check_fail "SSH 端口" "无法读取"
+    elif ssh_effective_ports_listening "${state// /}"; then
         check_ok "SSH 端口" "$state"
     else
         check_fail "SSH 端口" "$state"
@@ -17589,6 +17637,8 @@ self_check_access_security() {
     elif ! firewall_managed_file_is_secure "$FIREWALL_CONFIG" ||
         ! firewall_state_file_is_secure; then
         check_fail "主机防火墙" "配置文件不完整或不安全"
+    elif ! firewall_load_state >/dev/null 2>&1; then
+        check_fail "主机防火墙" "状态文件内容无效"
     elif ! firewall_runtime_enabled; then
         check_fail "主机防火墙" "配置存在但规则未运行"
     else
@@ -17598,16 +17648,34 @@ self_check_access_security() {
         else
             check_fail "防火墙自启" "未正常启用"
         fi
-        if firewall_config_matches_expected >/dev/null 2>&1; then
+        if (firewall_config_matches_expected) >/dev/null 2>&1; then
             check_ok "防火墙端口" "与默认端口、SSH、节点、Docker、公网监听及额外端口一致"
         else
-            check_fail "防火墙端口" "配置已过期，请执行防火墙更新"
+            case "$?" in
+                1) check_fail "防火墙端口" "配置已过期，请执行防火墙更新" ;;
+                3) check_fail "防火墙端口" "配置或运行规则未通过核验" ;;
+                *) check_warn "防火墙端口" "无法核对当前端口与配置" ;;
+            esac
         fi
     fi
 }
 
+check_bbr_parameter() {
+    local label="$1" state="$2" config="$3"
+
+    case "$config:$state" in
+        missing:*) check_fail "$label" "已记录的配置文件缺失，运行状态：$state" ;;
+        unsafe:*) check_fail "$label" "配置文件不安全" ;;
+        *:无法检测) check_warn "$label" "$state" ;;
+        deviated:已启用) check_warn "$label" "已启用，但持久配置偏离管理模板" ;;
+        *:已启用) check_ok "$label" "$state" ;;
+        absent:*) check_info "$label" "$state" ;;
+        *) check_fail "$label" "配置存在但未生效" ;;
+    esac
+}
+
 self_check_network_tuning() {
-    local bbr_config_expected=0 state
+    local config=absent state
 
     state="$(ipv6_summary_state)"
     case "$state" in
@@ -17616,31 +17684,59 @@ self_check_network_tuning() {
         *) check_warn "IPv6" "$state" ;;
     esac
 
-    if [ -e "$BBR_CONF" ] || [ -L "$BBR_CONF" ] || change_applied_recorded_readonly BBR_CONF; then
-        bbr_config_expected=1
+    # 外部启用的参数不要求存在 vpsbox 文件，已由脚本管理的配置需单独核对。
+    if [ -e "$BBR_CONF" ] || [ -L "$BBR_CONF" ]; then
+        if ! root_owned_config_file_is_safe_readonly "$BBR_CONF"; then
+            config=unsafe
+        elif bbr_fq_persistent_config_is_current; then
+            config=current
+        else
+            config=deviated
+        fi
+    elif change_applied_recorded_readonly BBR_CONF; then
+        config=missing
     fi
-    state="$(bbr_state)"
-    if [ "$state" = "已启用" ]; then
-        check_ok "BBR" "$state"
-    elif [ "$bbr_config_expected" -eq 1 ]; then
-        check_fail "BBR" "配置存在但未生效"
-    else
-        check_info "BBR" "$state"
-    fi
-    state="$(fq_state)"
-    if [ "$state" = "已启用" ]; then
-        check_ok "fq" "$state"
-    elif [ "$bbr_config_expected" -eq 1 ]; then
-        check_fail "fq" "配置存在但未生效"
-    else
-        check_info "fq" "$state"
+    check_bbr_parameter BBR "$(bbr_state)" "$config"
+    check_bbr_parameter fq "$(fq_state)" "$config"
+
+    if [ -e "$TCP_BUFFER_CONF" ] || [ -L "$TCP_BUFFER_CONF" ]; then
+        if ! root_owned_config_file_is_safe_readonly "$TCP_BUFFER_CONF"; then
+            check_fail "TCP 缓冲区" "配置文件不安全"
+            return 0
+        fi
+    elif change_applied_recorded_readonly TCP_BUFFER_CONF; then
+        check_fail "TCP 缓冲区" "已记录的配置文件缺失"
+        return 0
     fi
     state="$(tcp_buffer_summary_state)"
     case "$state" in
+        无法检测*) check_warn "TCP 缓冲区" "$state" ;;
         *未生效*|*未开启*|配置异常) check_fail "TCP 缓冲区" "$state" ;;
         第一档*|第二档*|第三档*) check_ok "TCP 缓冲区" "$state" ;;
         *) check_info "TCP 缓冲区" "$state" ;;
     esac
+}
+
+check_pending_system_changes() {
+    local item state pending=""
+
+    [ -e "$CHANGE_MANIFEST" ] || [ -L "$CHANGE_MANIFEST" ] || return 0
+    if [ ! -f "$CHANGE_MANIFEST" ] || [ -L "$CHANGE_MANIFEST" ] ||
+        [ "$(stat -c '%u:%g %a' "$CHANGE_MANIFEST" 2>/dev/null)" != "0:0 600" ]; then
+        check_fail "系统改动" "变更清单不安全或无法读取"
+        return 0
+    fi
+    while IFS= read -r item; do
+        if ! state="$(system_change_state "$item" 2>/dev/null)"; then
+            check_fail "系统改动" "变更清单不可读或已损坏"
+            return 0
+        fi
+        [ "$state" = pending ] || continue
+        pending+="${pending:+、}$(system_change_label "$item")"
+    done < <(system_change_items)
+    if [ -n "$pending" ]; then
+        check_warn "系统改动" "$pending 有未完成的修改，请在系统优化的恢复菜单中检查"
+    fi
 }
 
 self_check_maintenance() {
@@ -17659,6 +17755,8 @@ self_check_maintenance() {
         else
             check_fail "日志限制" "配置存在但未按预期生效或不安全"
         fi
+    elif change_applied_recorded_readonly JOURNALD_CONF; then
+        check_fail "日志限制" "已记录的配置文件缺失"
     elif [ "$state" = "已配置" ]; then
         max_use="$(journald_conf_value SystemMaxUse || echo "未配置")"
         max_file="$(journald_conf_value SystemMaxFileSize || echo "未配置")"
@@ -17666,8 +17764,8 @@ self_check_maintenance() {
     else
         check_info "日志限制" "$state"
     fi
-    state="$(journal_disk_usage)"
-    if [ "$state" = "无法检测" ]; then check_warn "日志占用" "$state"; else check_ok "日志占用" "$state"; fi
+    check_measurement "日志占用" journal_disk_usage
+    check_pending_system_changes
 
     if [ "$(reboot_required_state)" = "需要" ]; then
         check_warn "系统重启" "需要重启"
