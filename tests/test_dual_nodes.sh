@@ -251,6 +251,7 @@ test_service_actions_validate_config_before_mutation() {
                     local action=start_service_action running=1 enabled=0
                     local target log output expected
                     set_node_paths "$TEST_TMP/service-check-$mode-$protocol-$validity"
+                    mock_singbox_update_service_files "$CONFIG_DIR/units"
                     mkdir -p "$NODE_CONFIG_DIR"
                     chmod 700 "$CONFIG_DIR" "$NODE_CONFIG_DIR"
                     write_ss_config_fixture "$SS_CONFIG_PATH"
@@ -336,6 +337,10 @@ test_service_config_check_uses_service_working_directory() {
             (
                 local caller="$TEST_TMP/caller-$manager-$action" certificate expected_dir log
                 set_node_paths "$TEST_TMP/relative config-$manager-$action"
+                mock_singbox_update_service_files "$CONFIG_DIR/units"
+                service_manager_is_active() { return 0; }
+                service_is_enabled() { return 0; }
+                singbox_config_pids() { printf '12345\n'; }
                 mkdir -p "$NODE_CONFIG_DIR" "$caller"
                 chmod 700 "$CONFIG_DIR" "$NODE_CONFIG_DIR"
                 write_ss_config_fixture "$SS_CONFIG_PATH"
@@ -487,6 +492,26 @@ test_vless_ipv6_unavailable_rejected_before_transaction() {
     )
 }
 
+test_ss_ipv6_unavailable_rejected_before_and_during_transaction() {
+    (
+        local before
+        setup_vless_ipv6_creation_case ss-ipv6-disabled
+        before="$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+        ipv6_listen_available() { return 1; }
+        if create_or_rebuild_node <<< $'y\n[2001:db8::10]' > "$CONFIG_DIR/preflight.out" 2>&1; then
+            fail 'IPv6 不可用时不得重建 Shadowsocks 节点'
+        fi
+        assert_file_contains "$CONFIG_DIR/preflight.out" '无法提供 IPv6 监听'
+        [ ! -e "$NODE_TRANSACTION_DIR" ]
+        begin_node_creation_transaction Shadowsocks
+        if prepare_shadowsocks_node_stage 2001:db8::10 ss-ipv6 20002 >/dev/null 2>&1; then
+            fail '准备时缺少 IPv6 监听条件应取消事务'
+        fi
+        assert_eq "$before" "$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+        [ ! -e "$NODE_TRANSACTION_DIR" ]
+    )
+}
+
 setup_vless_ipv6_creation_case() {
     set_node_paths "$TEST_TMP/$1"
     mkdir -p "$NODE_CONFIG_DIR"
@@ -554,6 +579,7 @@ test_vless_ipv6_creation_preserves_sibling_and_requires_ipv6_tcp() {
         jq -e '(.inbounds | length) == 1 and .inbounds[0].listen == "::"' "$VLESS_CONFIG_PATH" >/dev/null
         [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '成功后应提交并清理事务'
         verify_all_node_runtime
+        assert_file_contains "$TEST_TMP/ipv6-create.out" '节点地址：\[2001:db8::10\]:20002'
         self_check_node_stack > "$CONFIG_DIR/check-ready.out"
         assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*VLESS Reality 节点.*\[2001:db8::10\]:20002 / IPv6 TCP 监听正常'
         ipv6_test_ready=0
@@ -602,6 +628,47 @@ test_vless_ipv6_disabled_during_preparation_cancels_transaction() {
         fi
         assert_eq "$before" "$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
         [ ! -e "$VLESS_CONFIG_PATH" ] && [ ! -e "$NODE_TRANSACTION_DIR" ]
+    )
+}
+
+test_ss_ipv6_rebuild_requires_ipv6_tcp_and_udp() {
+    (
+        local before udp=missing status=0
+        setup_vless_ipv6_creation_case ss-ipv6
+        before="$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+        random_password() { load_protocol_state ss && printf '%s' "$PASSWORD"; }
+        firewall_prepare_port_transition() { assert_eq '20002:20002' "$1:$2"; }
+        ss() {
+            case "$*" in
+                '-H -6 -ltn') printf 'LISTEN 0 4096 [::]:20002 [::]:*\n' ;;
+                '-H -6 -lun')
+                    case "$udp" in
+                        ready) printf 'UNCONN 0 0 [::]:20002 [::]:*\n' ;;
+                        error) return 1 ;;
+                    esac ;;
+                '-H -ltn'|'-H -lun') printf 'UNCONN 0 0 0.0.0.0:20002 0.0.0.0:*\n' ;;
+                *) return 2 ;;
+            esac
+        }
+        if create_or_rebuild_node <<< $'y\n[2001:db8::10]\n' > "$CONFIG_DIR/missing.out" 2>&1; then
+            fail 'IPv4 UDP 不可替代 IPv6 UDP'
+        fi
+        assert_file_contains "$CONFIG_DIR/missing.out" '节点端口未完整监听'
+        assert_eq "$before" "$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
+        assert_eq 0 "$ipv6_test_active"
+        udp=error
+        port_listener_ready 20002 both ipv6 || status=$?
+        assert_eq 2 "$status"
+        udp=ready
+        create_or_rebuild_node <<< $'y\n2001:db8::10\n' > "$CONFIG_DIR/ready.out" 2>&1
+        assert_eq '[2001:db8::10]:20002' "$(node_address)"
+        assert_file_contains "$CONFIG_DIR/ready.out" '节点地址：\[2001:db8::10\]:20002'
+        assert_file_contains "$SS_URI_FILE" '^ss://[^@]+@\[2001:db8::10\]:20002#'
+        self_check_node_stack > "$CONFIG_DIR/check-ready.out"
+        assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*Shadowsocks 节点.*IPv6 TCP、UDP 监听正常'
+        udp=missing
+        self_check_node_stack > "$CONFIG_DIR/check-missing.out"
+        assert_file_contains "$CONFIG_DIR/check-missing.out" 'FAIL.*Shadowsocks 节点.*IPv6 TCP、UDP 未完整监听'
     )
 }
 
@@ -1042,7 +1109,10 @@ test_delete_one_protocol_keeps_sibling_running() {
         write_uri_files
         : > "$event_log"
 
-        begin_node_transaction() { printf 'transaction\n' >> "$event_log"; }
+        begin_node_transaction() {
+            mkdir -p "$NODE_TRANSACTION_BACKUP"
+            printf '1\n' > "$NODE_TRANSACTION_BACKUP/service-running"
+        }
         mark_node_transaction_mutated() { printf 'mutated\n' >> "$event_log"; }
         commit_node_transaction() { printf 'commit\n' >> "$event_log"; }
         rollback_active_node_transaction() { printf 'rollback\n' >> "$event_log"; }
@@ -1054,7 +1124,7 @@ test_delete_one_protocol_keeps_sibling_running() {
         port_in_use_for_protocols() { return 1; }
         write_uri_files() { printf 'links\n' >> "$event_log"; }
         check_node_config_set() { return 0; }
-        setup_service() { printf 'setup\n' >> "$event_log"; }
+        setup_service() { printf 'setup %s\n' "$1" >> "$event_log"; }
         restart_singbox_cleanly() { printf 'restart\n' >> "$event_log"; }
         verify_all_node_runtime() { printf 'verify\n' >> "$event_log"; }
         firewall_complete_port_transition() { printf 'complete\n' >> "$event_log"; }
@@ -1065,9 +1135,42 @@ test_delete_one_protocol_keeps_sibling_running() {
             fail "目标 VLESS 文件应被删除"
         [ -e "$SS_CONFIG_PATH" ] && [ -e "$SS_STATE_FILE" ] ||
             fail "Shadowsocks 兄弟节点文件必须保留"
+        assert_file_contains "$event_log" '^setup preserve-enabled$'
         assert_file_contains "$event_log" '^restart$'
         assert_file_contains "$event_log" '^verify$'
         assert_file_contains "$event_log" '^complete$'
+    )
+}
+
+test_delete_one_protocol_keeps_stopped_service_stopped() {
+    (
+        local output="$TEST_TMP/delete-stopped.out"
+        set_node_paths "$TEST_TMP/delete-stopped"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_config_fixture "$SS_CONFIG_PATH"
+        write_vless_config_fixture "$VLESS_CONFIG_PATH"
+        write_ss_state_fixture "$SS_STATE_FILE"
+        write_vless_state_fixture "$VLESS_STATE_FILE"
+        forbid_init
+        is_systemd() { return 1; }
+        service_manager_is_active() { return 1; }
+        service_is_enabled() { return 1; }
+        service_stop() { :; }
+        stop_singbox_config_processes() { :; }
+        singbox_config_pids() { :; }
+        port_in_use_for_protocols() { return 1; }
+        firewall_prepare_port_transition() { :; }
+        firewall_complete_port_transition() { :; }
+        sleep() { :; }
+        setup_service() { forbid '停服时不得重新设置服务或启用自启'; }
+        restart_singbox_cleanly() { forbid '停服时不得启动其他节点'; }
+        verify_all_node_runtime() { forbid '停服时不得要求端口监听'; }
+
+        delete_node <<< y > "$output" 2>&1
+        assert_eq vless "$(configured_node_protocols)"
+        assert_file_contains "$output" '服务保持停止'
+        assert_no_forbidden
+        [ ! -e "$NODE_TRANSACTION_DIR" ]
     )
 }
 
@@ -1081,7 +1184,10 @@ test_delete_last_protocol_disables_service() {
         write_uri_files
         : > "$event_log"
 
-        begin_node_transaction() { printf 'transaction\n' >> "$event_log"; }
+        begin_node_transaction() {
+            mkdir -p "$NODE_TRANSACTION_BACKUP"
+            printf '0\n' > "$NODE_TRANSACTION_BACKUP/service-running"
+        }
         mark_node_transaction_mutated() { printf 'mutated\n' >> "$event_log"; }
         commit_node_transaction() { printf 'commit\n' >> "$event_log"; }
         rollback_active_node_transaction() { printf 'rollback\n' >> "$event_log"; }
@@ -1206,6 +1312,7 @@ test_delete_last_residual_node_without_singbox_skips_missing_service() {
 test_delete_damaged_protocol_keeps_valid_sibling_running() {
     (
         local event_log="$TEST_TMP/delete-damaged-with-sibling.events"
+        local active=1
         local output="$TEST_TMP/delete-damaged-with-sibling.out"
         local ss_config_before ss_state_before
 
@@ -1216,8 +1323,8 @@ test_delete_damaged_protocol_keeps_valid_sibling_running() {
         write_vless_config_fixture "$VLESS_CONFIG_PATH"
         write_vless_state_fixture "$VLESS_STATE_FILE"
         write_uri_files
-        printf '%s\n' '{"broken":true}' > "$VLESS_CONFIG_PATH"
-        chmod 600 "$VLESS_CONFIG_PATH"
+        # 磁盘配置可运行，只有状态文件损坏，允许停服后恢复健康节点。
+        printf '%s\n' 'broken' > "$VLESS_STATE_FILE"
         assert_eq damaged "$(protocol_node_status vless)" \
             "测试前提：目标 VLESS 节点必须处于损坏状态"
         ss_config_before="$(cat "$SS_CONFIG_PATH")"
@@ -1226,11 +1333,11 @@ test_delete_damaged_protocol_keeps_valid_sibling_running() {
         forbid_init
 
         require_node_commands() { return 0; }
-        service_is_running() { return 1; }
+        service_is_running() { [ "$active" = 1 ]; }
         service_is_enabled() { return 0; }
-        service_stop() { return 0; }
+        service_stop() { active=0; }
         stop_singbox_config_processes() { return 0; }
-        service_manager_is_active() { return 1; }
+        service_manager_is_active() { [ "$active" = 1 ]; }
         singbox_config_pids() { return 0; }
         port_in_use_for_protocols() {
             forbid "损坏配置对应的可解析 state 端口不得用于占用检查"
@@ -1296,12 +1403,13 @@ test_delete_partial_damaged_protocol_does_not_guess_firewall_port() {
         }
         firewall_runtime_enabled() { return 1; }
         firewall_control_plane_present() { return 0; }
-        setup_service() { return 0; }
-        restart_singbox_cleanly() { return 0; }
-        verify_all_node_runtime() { return 0; }
+        setup_service() { forbid '清理损坏节点不得启用原本停止的服务'; }
+        restart_singbox_cleanly() { forbid '清理损坏节点不得启动原本停止的服务'; }
+        verify_all_node_runtime() { forbid '原服务已停止，无需验收监听'; }
 
         delete_vless_reality_node <<< y > "$output" 2>&1 ||
             fail "状态文件缺失时仍应能清理固定路径上的损坏 VLESS 配置"
+        assert_file_contains "$output" '服务保持停止'
 
         [ ! -e "$VLESS_CONFIG_PATH" ] && [ ! -L "$VLESS_CONFIG_PATH" ] ||
             fail "残缺目标的配置文件应被删除"
@@ -1312,6 +1420,24 @@ test_delete_partial_damaged_protocol_does_not_guess_firewall_port() {
         assert_file_contains "$output" '未自动猜测或删除防火墙端口' \
             "防火墙持久控制面存在时必须明确保留无法确认的旧端口规则"
         assert_no_forbidden "残缺节点清理使用了未经确认的目标端口"
+    )
+}
+
+test_damaged_cleanup_checks_config_in_service_working_directory() {
+    (
+        local before="$PWD" output="$TEST_TMP/cleanup-cwd.out"
+        set_node_paths "$TEST_TMP/cleanup-cwd"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_vless_config_fixture "$VLESS_CONFIG_PATH"
+        is_systemd() { return 0; }
+        service_is_running() { return 0; }
+        sing-box() {
+            [ "$PWD" = "$CONFIG_DIR" ] && [ "$*" = "check -C $NODE_CONFIG_DIR" ] &&
+                touch "$TEST_TMP/checked-from-service-dir"
+        }
+        delete_vless_reality_node <<< n > "$output" 2>&1
+        [ -e "$TEST_TMP/checked-from-service-dir" ] || fail '清理前应使用服务工作目录检查配置'
+        assert_eq "$before" "$PWD"
     )
 }
 
@@ -1469,8 +1595,9 @@ test_damaged_protocol_cleanup_rolls_back_after_late_failure() {
             "cleanup 回滚必须逐字恢复原损坏配置"
         assert_eq "$vless_state_before" "$(cat "$VLESS_STATE_FILE")" \
             "cleanup 回滚必须恢复原目标状态"
-        assert_file_contains "$output" '恢复' \
+        assert_file_contains "$output" '已恢复到删除前状态' \
             "cleanup 回滚完成后必须向用户说明恢复结果"
+        assert_file_not_contains "$output" '已恢复到创建前状态'
     )
 }
 
@@ -2054,6 +2181,37 @@ test_atomic_staging_rejects_cross_device_node_directory() {
             fail "节点目录跨文件系统时不得声称可以原子替换"
         fi
         assert_file_contains "$output" '不在同一文件系统'
+    )
+}
+
+test_node_state_last_line_without_newline_is_validated() {
+    (
+        set_node_paths "$TEST_TMP/state-eof"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_state_fixture "$SS_STATE_FILE"
+        write_ss_config_fixture "$SS_CONFIG_PATH"
+        printf '%s' "$(cat "$SS_STATE_FILE")" > "$SS_STATE_FILE"
+        assert_eq normal "$(protocol_node_status ss)" '有效末行不能因缺少换行被忽略'
+        printf '\nNAME=duplicate' >> "$SS_STATE_FILE"
+        assert_eq damaged "$(protocol_node_status ss)" '末行重复键必须拒绝'
+    )
+}
+
+test_node_config_rejects_multiple_json_documents() {
+    (
+        set_node_paths "$TEST_TMP/extra-json"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_state_fixture "$SS_STATE_FILE"
+        write_ss_config_fixture "$SS_CONFIG_PATH"
+        write_vless_state_fixture "$VLESS_STATE_FILE"
+        write_vless_config_fixture "$VLESS_CONFIG_PATH"
+        sed -i '1i{}' "$SS_CONFIG_PATH" "$VLESS_CONFIG_PATH"
+        assert_eq damaged "$(protocol_node_status ss)"
+        assert_eq damaged "$(protocol_node_status vless)"
+        if view_node_link > "$CONFIG_DIR/view.out" 2>&1; then
+            fail '多份 JSON 拼接时不得导出链接'
+        fi
+        assert_file_not_contains "$CONFIG_DIR/view.out" '(ss|vless)://'
     )
 }
 
@@ -2964,6 +3122,32 @@ CHILD
     done
 }
 
+test_node_status_keeps_credentials_out_of_jq_arguments() {
+    (
+        set_node_paths "$TEST_TMP/jq-arguments"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_state_fixture "$SS_STATE_FILE"
+        write_ss_config_fixture "$SS_CONFIG_PATH"
+        write_vless_state_fixture "$VLESS_STATE_FILE"
+        write_vless_config_fixture "$VLESS_CONFIG_PATH"
+        forbid_init
+        jq() {
+            local arg secret
+            for arg in "$@"; do
+                for secret in "$PASSWORD" "$UUID" "$REALITY_PRIVATE_KEY" "$REALITY_SHORT_ID"; do
+                    if [ -n "$secret" ] && [[ "$arg" == *"$secret"* ]]; then
+                        forbid '节点校验不得将凭据放进 jq 参数'
+                    fi
+                done
+            done
+            command jq "$@"
+        }
+        assert_eq normal "$(protocol_node_status ss)"
+        assert_eq normal "$(protocol_node_status vless)"
+        assert_no_forbidden
+    )
+}
+
 test_config_state_identity_and_credentials_must_match() {
     (
         set_node_paths "$TEST_TMP/mismatch-ss-id"
@@ -3560,6 +3744,8 @@ main() {
         test_ipv6_host_state_and_uri_round_trip
         test_node_templates_use_one_listener_for_each_ipv6_mode
         test_vless_ipv6_unavailable_rejected_before_transaction
+        test_ss_ipv6_unavailable_rejected_before_and_during_transaction
+        test_ss_ipv6_rebuild_requires_ipv6_tcp_and_udp
         test_vless_ipv6_creation_preserves_sibling_and_requires_ipv6_tcp
         test_vless_ipv6_creation_failure_restores_original_nodes
         test_vless_ipv6_disabled_during_preparation_cancels_transaction
@@ -3579,12 +3765,14 @@ main() {
         test_ssh_port_changes_respect_stopped_node_ports
         test_stopped_target_port_is_rechecked_against_system_listeners
         test_delete_one_protocol_keeps_sibling_running
+        test_delete_one_protocol_keeps_stopped_service_stopped
         test_delete_last_protocol_disables_service
         test_delete_residual_node_without_singbox_keeps_sibling_static
         test_delete_last_residual_node_without_singbox_skips_missing_service
         test_delete_damaged_protocol_keeps_valid_sibling_running
         test_delete_partial_damaged_protocol_does_not_guess_firewall_port
         test_running_service_with_invalid_disk_config_blocks_damaged_cleanup
+        test_damaged_cleanup_checks_config_in_service_working_directory
         test_delete_damaged_protocol_rejects_unsafe_target_before_mutation
         test_delete_damaged_protocol_requires_valid_sibling
         test_damaged_protocol_cleanup_rolls_back_after_late_failure
@@ -3605,6 +3793,8 @@ main() {
         test_interrupted_restore_leaves_node_config_dir_usable
         test_atomic_staging_rejects_cross_device_node_directory
         test_state_file_field_validation_rejects_malformed_values
+        test_node_state_last_line_without_newline_is_validated
+        test_node_config_rejects_multiple_json_documents
         test_firewall_sync_failure_does_not_block_node_transaction_completion
         test_unrecovered_pending_transaction_blocks_new_operation
         test_pending_node_rollback_blocks_service_changes
@@ -3631,6 +3821,7 @@ main() {
         test_node_commit_unsafe_marker_preserves_backup
         test_node_commit_interruptions_respect_publication_boundary
         test_config_state_identity_and_credentials_must_match
+        test_node_status_keeps_credentials_out_of_jq_arguments
         test_protocol_status_distinguishes_template_drift_from_damage
         test_self_check_warns_for_template_drift_without_integrity_failure
         test_staged_core_validation_does_not_require_uri_files

@@ -1415,7 +1415,9 @@ test_singbox_update_without_package_rolls_back_binary_and_service() {
         node_core_artifacts_present() { return 1; }
         # 服务管理器 active，但没有精确匹配 vpsbox 配置目录的进程。
         service_is_running() { return 1; }
-        service_manager_is_active() { return 0; }
+        local running=1
+        service_manager_is_active() { [ "$running" = 1 ]; }
+        service_stop() { running=0; }
         service_is_enabled() { return 0; }
         prepare_singbox_rollback_package() { return 23; }
         install_singbox_package_file() {

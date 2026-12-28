@@ -162,6 +162,7 @@ ACTIVE_NTP_ROLLBACK_ARGS=()
 ACTIVE_NTP_SERVICE_ROLLBACK=0
 ACTIVE_NTP_SERVICE_ROLLBACK_ARGS=()
 ACTIVE_NTP_TRACKING_CANCEL=0
+ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS=()
 ACTIVE_SINGBOX_UPDATE_BINARY=""
 ACTIVE_SINGBOX_UPDATE_BACKUP=""
 ACTIVE_SINGBOX_UPDATE_DIR=""
@@ -810,6 +811,9 @@ cleanup_vpsbox_runtime_firewall_transactions() {
 }
 
 cleanup_vpsbox_runtime_service_transactions() {
+    if [ "${#ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS[@]}" -gt 0 ]; then
+        rollback_singbox_service_action "${ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS[@]}" || true
+    fi
     if declare -F cleanup_active_fail2ban_test >/dev/null 2>&1; then
         cleanup_active_fail2ban_test ||
             warn "Fail2ban 测试地址自动解封失败，请按错误提示手动清理。"
@@ -1762,6 +1766,7 @@ run_singbox_installer() {
     local version="${1:-$SINGBOX_RELEASE_VERSION}"
     local arch suffix asset tmp_dir tmp
 
+    refuse_service_mutation_in_test run_singbox_installer || return 1
     [[ "$version" =~ ^[0-9]+([.][0-9]+){2}$ ]] || { err "sing-box 版本格式无效：$version"; return 1; }
 
     detect_os
@@ -1845,6 +1850,7 @@ prepare_singbox_rollback_package() {
 install_singbox_package_file() {
     local package="$1"
 
+    refuse_service_mutation_in_test install_singbox_package_file || return 1
     [ -f "$package" ] && [ ! -L "$package" ] || return 1
     detect_os
     case "$OS" in
@@ -2457,15 +2463,25 @@ singbox_artifacts_present() {
         pgrep -x sing-box >/dev/null 2>&1
 }
 
+read_singbox_binary_version() {
+    local output first
+    # version 打印首行后仍可能失败，必须先确认命令完整退出，再取版本号。
+    output="$("$1" version 2>/dev/null)" || return 1
+    first="${output%%$'\n'*}"
+    [[ "$first" =~ ^sing-box\ version\ ([^[:space:]]+)$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 singbox_version() {
     if singbox_installed; then
-        sing-box version 2>/dev/null | head -n1 | sed 's/^sing-box version //'
+        read_singbox_binary_version sing-box
     else
         echo "-"
     fi
 }
 
 install_singbox_if_missing() {
+    local installed_version
     if singbox_installed; then
         return 0
     fi
@@ -2482,7 +2498,11 @@ install_singbox_if_missing() {
         return 1
     fi
 
-    info "sing-box 安装完成：$(singbox_version)"
+    if ! installed_version="$(singbox_version)" || [ "$installed_version" != "$SINGBOX_RELEASE_VERSION" ]; then
+        err "安装后无法确认 sing-box 为受管版本 v$SINGBOX_RELEASE_VERSION，已取消后续操作，请检查已安装的软件包。"
+        return 1
+    fi
+    info "sing-box 安装完成：$installed_version"
 }
 
 install_singbox_for_node_transaction() {
@@ -2638,16 +2658,15 @@ stop_singbox_config_processes() {
 
 restart_singbox_cleanly() {
     local require_vpsbox_process="${1:-1}"
-    local stop_failed=0
 
     [[ "$require_vpsbox_process" =~ ^[01]$ ]] || return 2
 
-    service_stop 2>/dev/null || stop_failed=1
+    service_stop 2>/dev/null || true
     stop_singbox_config_processes || {
         err "旧 sing-box 进程无法停止，已拒绝启动新实例。"
         return 1
     }
-    if [ "$stop_failed" -eq 1 ] && service_manager_is_active; then
+    if service_manager_is_active; then
         err "服务管理器未能停止旧 sing-box，已拒绝启动新实例。"
         return 1
     fi
@@ -2656,12 +2675,8 @@ restart_singbox_cleanly() {
     [ "$require_vpsbox_process" = "0" ] || [ -n "$(singbox_config_pids)" ]
 }
 
-restore_singbox_service_state() {
-    local was_enabled="$1" was_active="$2" require_vpsbox_process="${3:-1}"
-
-    [[ "$require_vpsbox_process" =~ ^[01]$ ]] || return 2
-
-    if [ "$was_enabled" = "1" ]; then
+restore_singbox_service_enabled() {
+    if [ "$1" = "1" ]; then
         service_enable || return 1
         service_is_enabled || return 1
     else
@@ -2670,6 +2685,11 @@ restore_singbox_service_state() {
         fi
         service_is_enabled && return 1
     fi
+    return 0
+}
+
+restore_singbox_service_runtime() {
+    local was_active="$1" require_vpsbox_process="$2"
     if [ "$was_active" = "1" ]; then
         restart_singbox_cleanly "$require_vpsbox_process"
     else
@@ -2679,6 +2699,14 @@ restore_singbox_service_state() {
         stop_singbox_config_processes || return 1
         ! service_manager_is_active && [ -z "$(singbox_config_pids)" ]
     fi
+}
+
+restore_singbox_service_state() {
+    local was_enabled="$1" was_active="$2" require_vpsbox_process="${3:-1}"
+
+    [[ "$require_vpsbox_process" =~ ^[01]$ ]] || return 2
+    restore_singbox_service_enabled "$was_enabled" || return 1
+    restore_singbox_service_runtime "$was_active" "$require_vpsbox_process"
 }
 
 show_service_status() {
@@ -3067,7 +3095,8 @@ load_state_file() {
     local seen_keys=""
 
     node_file_is_secure "$file" || return 1
-    while IFS='=' read -r key value; do
+    # 手工编辑可能省略末尾换行，最后一项仍须参与校验和重复键检查。
+    while IFS='=' read -r key value || [ -n "$key$value" ]; do
         case "$key" in
             ""|'#'*) continue ;;
             DOMAIN|NAME|PORT|PASSWORD|METHOD|PROTOCOL|UUID|FLOW|REALITY_SERVER_NAME|REALITY_PRIVATE_KEY|REALITY_PUBLIC_KEY|REALITY_SHORT_ID|FINGERPRINT|CONFIG_ID)
@@ -3140,13 +3169,15 @@ node_config_matches_loaded_state() {
 
     command -v jq >/dev/null 2>&1 || return 1
     node_file_is_secure "$config" || return 1
+    # 凭据通过管道交给 jq，避免在进程参数中暴露密码、UUID 或 Reality 密钥。
     case "$protocol" in
         ss)
-            jq -e \
+            jq -se \
                 --argjson port "$PORT" \
                 --arg method "$METHOD" \
-                --arg password "$PASSWORD" \
+                --rawfile password <(printf '%s' "$PASSWORD") \
                 --arg config_id "$CONFIG_ID" '
+                select(length == 1) | .[0] |
                 (.inbounds | type == "array" and length > 0) and
                 all(.inbounds[];
                     .type == "shadowsocks" and
@@ -3158,14 +3189,15 @@ node_config_matches_loaded_state() {
             ' "$config" >/dev/null 2>&1
             ;;
         vless)
-            jq -e \
+            jq -se \
                 --argjson port "$PORT" \
-                --arg uuid "$UUID" \
+                --rawfile uuid <(printf '%s' "$UUID") \
                 --arg flow "$FLOW" \
                 --arg server_name "$REALITY_SERVER_NAME" \
-                --arg private_key "${REALITY_PRIVATE_KEY:-}" \
-                --arg short_id "$REALITY_SHORT_ID" \
+                --rawfile private_key <(printf '%s' "${REALITY_PRIVATE_KEY:-}") \
+                --rawfile short_id <(printf '%s' "$REALITY_SHORT_ID") \
                 --arg config_id "$CONFIG_ID" '
+                select(length == 1) | .[0] |
                 (.inbounds | type == "array" and length > 0) and
                 all(.inbounds[];
                     .type == "vless" and
@@ -3212,9 +3244,9 @@ node_config_matches_vpsbox_template() {
         vless)
             jq -e \
                 --arg config_id "$CONFIG_ID" \
-                --arg uuid "${UUID:-}" \
+                --rawfile uuid <(printf '%s' "${UUID:-}") \
                 --arg flow "${FLOW:-}" \
-                --arg short_id "${REALITY_SHORT_ID:-}" '
+                --rawfile short_id <(printf '%s' "${REALITY_SHORT_ID:-}") '
                 (.inbounds | type == "array" and (length == 1 or length == 2)) and
                 (all(.inbounds[];
                     (.listen == "0.0.0.0" or .listen == "::") and
@@ -3728,8 +3760,7 @@ prompt_node_host() {
 
         if [ -z "$host" ]; then
             info "正在自动检测 VPS 公网 IPv4..."
-            host="$(normalize_host "$(public_ipv4 || true)")"
-            if ! is_ipv4_address "$host"; then
+            if ! host="$(public_ipv4)" || ! is_ipv4_address "$host"; then
                 warn "公网 IPv4 自动检测失败，请手动输入节点连接地址。"
                 continue
             fi
@@ -5373,7 +5404,7 @@ restore_node_files() {
     # v1.0.43 起的旧事务可能仍含 URI 快照；URI 现已按派生缓存处理，
     # 恢复只信任配置和状态，随后安全重建，失败不会掩盖核心恢复结果。
     repair_node_uri_cache_best_effort "节点事务恢复后"
-    info "已恢复到创建前状态。"
+    info "已恢复操作前的节点配置和服务状态。"
 }
 
 rollback_node_files_transaction() {
@@ -5597,12 +5628,19 @@ port_conflicts_with_existing_node() {
 }
 
 port_listener_ready() {
-    local port="$1" protocols="${2:-both}" family="${3:-any}" output
+    local port="$1" protocols="${2:-both}" family="${3:-any}" output flags
 
     if [ "$family" = ipv6 ]; then
-        [ "$protocols" = tcp ] || return 2
+        case "$protocols" in
+            tcp) flags=-ltn ;;
+            udp) flags=-lun ;;
+            both)
+                port_listener_ready "$port" tcp ipv6 && port_listener_ready "$port" udp ipv6
+                return ;;
+            *) return 2 ;;
+        esac
         command -v ss >/dev/null 2>&1 || return 2
-        output="$(ss -H -6 -ltn 2>/dev/null)" || return 2
+        output="$(ss -H -6 "$flags" 2>/dev/null)" || return 2
         printf '%s\n' "$output" |
             awk -v port="$port" '$4 ~ (":" port "$") { found=1 } END { exit !found }'
         return
@@ -5639,7 +5677,7 @@ ipv6_listen_available() {
     return 0
 }
 
-require_vless_ipv6_support() {
+require_node_ipv6_support() {
     local host="$1"
 
     [[ "$host" == *:* ]] || return 0
@@ -6407,6 +6445,7 @@ setup_service() {
         err "sing-box 文件不可执行，无法创建服务：$bin"
         return 1
     }
+    refuse_service_mutation_in_test setup_service || return 1
 
     if is_systemd; then
         [ ! -L /etc/systemd/system/sing-box.service ] || { err "sing-box systemd 服务文件是符号链接，已拒绝覆盖。"; return 1; }
@@ -6417,8 +6456,6 @@ setup_service() {
             return 1
         }
         retry 3 2 systemctl daemon-reload || return 1
-        service_enable || return 1
-        return 0
     elif [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
         [ ! -L /etc/init.d/sing-box ] || { err "sing-box OpenRC 服务文件是符号链接，已拒绝覆盖。"; return 1; }
         publish_singbox_service_definition \
@@ -6427,12 +6464,12 @@ setup_service() {
             err "无法安全写入 sing-box OpenRC 服务文件。"
             return 1
         }
-        service_enable || return 1
-        return 0
     else
         err "未检测到 systemd/OpenRC，无法创建服务。"
         return 1
     fi
+    # 删除其中一个节点只刷新运行中的服务定义，保留用户的自启设置。
+    [ "${1:-}" = preserve-enabled ] || service_enable
 }
 
 prepare_node_layout_for_write() {
@@ -6450,10 +6487,10 @@ verify_all_node_runtime() {
         [[ ",$nodes," == *",$protocol,"* ]] || continue
         load_protocol_state "$protocol" || return 1
         family=any
+        [[ "${DOMAIN:-}" != *:* ]] || family=ipv6
         if [ "$protocol" = "vless" ]; then
             [ -n "${REALITY_PRIVATE_KEY:-}" ] || return 1
             protocols=tcp
-            [[ "${DOMAIN:-}" != *:* ]] || family=ipv6
         else
             protocols=both
         fi
@@ -6569,6 +6606,10 @@ prepare_shadowsocks_node_stage() {
     local domain="$1" name="$2" port="$3"
     local password config_id staged_config staged_state
 
+    if ! require_node_ipv6_support "$domain"; then
+        rollback_node_files_transaction || true
+        return 1
+    fi
     info "正在自动生成随机强密码..."
     if ! password="$(random_password)" || [ -z "$password" ]; then
         rollback_node_files_transaction || true
@@ -6599,7 +6640,7 @@ prepare_vless_reality_node_stage() {
     local check_status=0
     local -a keypair
 
-    if ! require_vless_ipv6_support "$domain"; then
+    if ! require_node_ipv6_support "$domain"; then
         rollback_node_files_transaction || true
         return 1
     fi
@@ -6733,6 +6774,7 @@ create_or_rebuild_node() {
         info "输入已结束，已取消。"
         return 1
     fi
+    require_node_ipv6_support "$domain" || return 1
     default_name="$(default_name_for_host "$domain")"
     prompt_node_name "$domain" "$default_name" name || return 1
     if ! port="$(choose_node_port "$existing_port" both "$existing_protocols" "$sibling_ports")"; then
@@ -6790,7 +6832,7 @@ create_vless_reality_node() {
         info "输入已结束，已取消。"
         return 1
     fi
-    require_vless_ipv6_support "$domain" || return 1
+    require_node_ipv6_support "$domain" || return 1
     default_name="$(default_name_for_host "$domain")"
     default_name="vless-${default_name#ss-}"
     prompt_node_name "$domain" "$default_name" name || return 1
@@ -6867,7 +6909,7 @@ view_node_link() {
 ========================================
  VLESS Reality 节点
 ========================================
- 节点地址：${DOMAIN}:${PORT}
+ 节点地址：$(uri_host "$DOMAIN"):${PORT}
  Reality SNI：${REALITY_SERVER_NAME}
  流控：${FLOW}
 ----------------------------------------
@@ -6880,7 +6922,7 @@ EOF
 ========================================
  Shadowsocks 节点
 ========================================
- 节点地址：${DOMAIN}:${PORT}
+ 节点地址：$(uri_host "$DOMAIN"):${PORT}
  加密方式：${METHOD}
  密码：${PASSWORD}
 ----------------------------------------
@@ -7001,14 +7043,19 @@ refresh_egress_after_node_deletion() {
 }
 
 accept_node_deletion_result() {
-    local singbox_available="$1" cleanup_mode="$2"
+    local singbox_available="$1" was_active="$2"
 
     if node_exists; then
         if [ "$singbox_available" -eq 1 ]; then
-            if ! check_node_config_set ||
-                ! setup_service ||
+            if ! check_node_config_set; then
+                fail_after_node_rollback "剩余节点配置校验失败" "删除前" || true
+                return 1
+            fi
+            if [ "$was_active" = 1 ] && {
+                ! setup_service preserve-enabled ||
                 ! restart_singbox_cleanly ||
-                ! verify_all_node_runtime; then
+                ! verify_all_node_runtime
+            }; then
                 fail_after_node_rollback "剩余节点恢复运行失败" "删除前" || true
                 return 1
             fi
@@ -7029,7 +7076,7 @@ accept_node_deletion_result() {
 }
 
 finish_node_deletion() {
-    local label="$1" singbox_available="$2" cleanup_mode="$3" port_unknown="$4"
+    local label="$1" singbox_available="$2" cleanup_mode="$3" port_unknown="$4" was_active="$5"
 
     if [ "$cleanup_mode" -eq 0 ] && ! firewall_complete_port_transition; then
         fail_after_node_rollback "主机防火墙端口同步失败" "删除前" || true
@@ -7043,14 +7090,14 @@ finish_node_deletion() {
         warn "无法从损坏状态中取得可信旧端口，未自动猜测或删除防火墙端口；请进入 [4] 主机防火墙执行一键开启/更新。"
     fi
     if node_exists; then
-        if [ "$singbox_available" -eq 1 ]; then
-            if [ "$cleanup_mode" -eq 1 ]; then
-                info "损坏的 $label 节点残留已清理，其他节点继续运行。"
-            else
-                info "$label 节点已删除，其他节点继续运行。"
-            fi
-        else
+        if [ "$singbox_available" -eq 0 ]; then
             info "$label 节点已删除；其他节点配置已保留，但 sing-box 未安装，当前不会运行。"
+        elif [ "$was_active" = 0 ]; then
+            info "$label 节点已删除，其他节点配置已保留，sing-box 服务保持停止。"
+        elif [ "$cleanup_mode" -eq 1 ]; then
+            info "损坏的 $label 节点残留已清理，其他节点继续运行。"
+        else
+            info "$label 节点已删除，其他节点继续运行。"
         fi
     else
         if [ "$singbox_available" -eq 1 ]; then
@@ -7069,7 +7116,7 @@ delete_node_protocol() {
     local protocol="$1" label node_port="" node_protocols
     local confirm transaction_validation="full" singbox_available=1
     local firewall_drop_udp="" status sibling_protocol sibling_status
-    local cleanup_mode=0 port_unknown=0
+    local cleanup_mode=0 port_unknown=0 was_active=0
 
     case "$protocol" in
         vless)
@@ -7126,7 +7173,7 @@ delete_node_protocol() {
             port_unknown=1
             if command -v sing-box >/dev/null 2>&1 &&
                 service_is_running &&
-                ! sing-box check -C "$NODE_CONFIG_DIR" >/dev/null 2>&1; then
+                ! check_node_config_directory "$NODE_CONFIG_DIR" >/dev/null 2>&1; then
                 err "sing-box 当前仍在运行，但磁盘节点配置无法通过检查；停止服务前无法保证失败回滚后恢复运行。"
                 err "请先在 sing-box 管理中停止服务，再重新清理损坏节点。"
                 return 1
@@ -7165,12 +7212,17 @@ delete_node_protocol() {
 
     prepare_node_deletion_transaction \
         "$transaction_validation" "$cleanup_mode" "$node_port" "$firewall_drop_udp" || return 1
+    if [ "$singbox_available" -eq 1 ] &&
+        { ! was_active="$(cat "$NODE_TRANSACTION_BACKUP/service-running")" || [[ ! "$was_active" =~ ^[01]$ ]]; }; then
+        fail_after_node_rollback "无法读取删除前的服务状态" "删除前" || true
+        return 1
+    fi
     stop_node_runtime_for_deletion \
         "$singbox_available" "$node_port" "$node_protocols" || return 1
     publish_node_deletion "$protocol" "$label" "$singbox_available" || return 1
-    accept_node_deletion_result "$singbox_available" "$cleanup_mode" || return 1
+    accept_node_deletion_result "$singbox_available" "$was_active" || return 1
     finish_node_deletion \
-        "$label" "$singbox_available" "$cleanup_mode" "$port_unknown"
+        "$label" "$singbox_available" "$cleanup_mode" "$port_unknown" "$was_active"
 }
 
 delete_vless_reality_node() {
@@ -7185,7 +7237,7 @@ singbox_binary_version_at() {
     local binary="$1"
 
     [ -x "$binary" ] && [ ! -L "$binary" ] || return 1
-    "$binary" version 2>/dev/null | head -n1 | sed 's/^sing-box version //'
+    read_singbox_binary_version "$binary"
 }
 
 restore_singbox_binary_atomically() {
@@ -7289,6 +7341,8 @@ singbox_update_service_entries() {
 }
 
 singbox_update_service_path() {
+    # 测试必须提供隔离的服务文件路径，避免回滚时触及宿主机。
+    refuse_service_mutation_in_test singbox_update_service_path || return 1
     case "$1" in
         systemd-local) printf '%s\n' /etc/systemd/system/sing-box.service ;;
         systemd-usr) printf '%s\n' /usr/lib/systemd/system/sing-box.service ;;
@@ -7574,7 +7628,8 @@ restore_singbox_update_backup() {
         return 1
     fi
     require_vpsbox_process="$(cat "$backup_dir/service/require-managed")" || return 1
-    if ! service_stop 2>/dev/null && service_manager_is_active; then
+    service_stop 2>/dev/null || true
+    if service_manager_is_active; then
         err "更新后的 sing-box 服务无法停止，已拒绝在运行中覆盖二进制。"
         failed=1
     fi
@@ -7706,7 +7761,9 @@ recover_pending_singbox_update() {
     [ "$package_name" = "none" ] ||
         rollback_package="$SINGBOX_UPDATE_TRANSACTION_DIR/$package_name"
 
-    warn "检测到上次未完成的 sing-box 更新，正在恢复旧版本。"
+    if [ "${1:-}" != commit-failed ]; then
+        warn "检测到上次未完成的 sing-box 更新，正在恢复旧版本。"
+    fi
     if ! restore_singbox_update_backup \
         "$binary_path" "$SINGBOX_UPDATE_TRANSACTION_DIR/old-binary" \
         "$SINGBOX_UPDATE_TRANSACTION_DIR" "$was_enabled" "$was_active" \
@@ -7719,7 +7776,7 @@ recover_pending_singbox_update() {
         return 1
     }
     remove_singbox_update_transaction_dir || return 1
-    info "上次中断的 sing-box 更新已恢复到 v$old_version。"
+    info "sing-box 已恢复到 v$old_version。"
 }
 
 begin_singbox_update_transaction() {
@@ -7856,8 +7913,10 @@ prepare_singbox_update_inputs() {
         return 0
     fi
     detected_binary="$(command -v sing-box)"
-    detected_version="$(singbox_version)"
-    [[ "$detected_version" =~ ^[0-9]+([.][0-9]+){2}$ ]] || { err "无法识别当前 sing-box 版本，已取消更新。"; return 1; }
+    if ! detected_version="$(singbox_version)" || [[ ! "$detected_version" =~ ^[0-9]+([.][0-9]+){2}$ ]]; then
+        err "无法识别当前 sing-box 版本，已取消更新。"
+        return 1
+    fi
     relation="$(version_relation "$SINGBOX_RELEASE_VERSION" "$detected_version")" || {
         err "无法比较 sing-box 版本，已取消更新。"
         return 1
@@ -7970,9 +8029,8 @@ install_and_accept_singbox_update() {
         return 1
     fi
 
-    installed_version="$(singbox_version)"
-    if [ "$installed_version" != "$SINGBOX_RELEASE_VERSION" ]; then
-        fail_singbox_update_with_rollback "安装后的 sing-box 版本异常（当前：$installed_version），正在恢复旧版本。"
+    if ! installed_version="$(singbox_version)" || [ "$installed_version" != "$SINGBOX_RELEASE_VERSION" ]; then
+        fail_singbox_update_with_rollback "安装后的 sing-box 版本异常（当前：${installed_version:-无法读取}），正在恢复旧版本。"
         return 1
     fi
 
@@ -8009,7 +8067,14 @@ update_singbox() {
         "$had_nodes" "$was_enabled" "$was_active" || return 1
 
     commit_singbox_update_transaction || {
-        err "sing-box 已更新，但临时备份清理失败：$backup_dir"
+        # pending 移除前仍可回滚。移除后即使同步或清理失败，也不能再覆盖已验收的新版。
+        if singbox_update_pending; then
+            err "sing-box 更新未提交，无法移除待恢复标记，正在尝试恢复旧版本。"
+            recover_pending_singbox_update commit-failed ||
+                err "恢复未完成，请检查更新事务目录：$backup_dir"
+        else
+            err "sing-box 新版已保留，但更新记录同步或备份清理失败：$backup_dir"
+        fi
         return 1
     }
     info "更新完成：$(singbox_version)"
@@ -17583,15 +17648,15 @@ self_check_node_stack() {
             node_protocols=tcp
             listener_ok="TCP 监听正常"
             listener_fail="TCP 未监听"
-            if [[ "${DOMAIN:-}" == *:* ]]; then
-                family=ipv6
-                listener_ok="IPv6 TCP 监听正常"
-                listener_fail="IPv6 TCP 未监听"
-            fi
         else
             node_protocols=both
             listener_ok="TCP、UDP 监听正常"
             listener_fail="TCP、UDP 未完整监听"
+        fi
+        if [[ "${DOMAIN:-}" == *:* ]]; then
+            family=ipv6
+            listener_ok="IPv6 $listener_ok"
+            listener_fail="IPv6 $listener_fail"
         fi
         if port_listener_ready "$PORT" "$node_protocols" "$family"; then
             check_ok "$label 节点" "$endpoint / $listener_ok"
@@ -18781,6 +18846,92 @@ verify_current_node_runtime() {
     verify_all_node_runtime
 }
 
+rollback_singbox_service_action() {
+    local was_enabled="$1" was_active="$2" managed="$3" backup="$4" unit="$5"
+    local runtime_changed="${6:-0}" definition_ready=1 failed=0
+
+    ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS=()
+    # 原本没有本地 unit 时，须在删除新定义之前撤销它创建的自启链接。
+    if [ "$was_enabled" = 0 ] && service_is_enabled; then
+        restore_singbox_service_enabled 0 || failed=1
+    fi
+    if [ -n "$backup" ]; then
+        if ! validate_node_backup_file_entry "$backup/manifest" unit "$backup/unit" ||
+            ! restore_node_file_from_backup "$backup" unit "$backup/unit" "$unit" ||
+            { [ "$(singbox_update_service_manager)" = systemd ] && ! systemctl daemon-reload; }; then
+            definition_ready=0
+            failed=1
+        fi
+    fi
+    if [ "$definition_ready:$was_enabled" = 1:1 ] && ! service_is_enabled; then
+        restore_singbox_service_enabled 1 || failed=1
+    fi
+    # 设置服务失败时尚未停服，不打断仍在运行的原实例。定义恢复失败时只停不启。
+    if [ "$runtime_changed" = 1 ]; then
+        if [ "$definition_ready" = 0 ]; then
+            restore_singbox_service_runtime 0 0 || true
+        elif ! restore_singbox_service_runtime "$was_active" "$managed" ||
+            { [ "$was_active:$managed" = 1:1 ] && ! verify_current_node_runtime; }; then
+            failed=1
+        fi
+    fi
+    if [ "$failed" != 0 ]; then
+        err "sing-box 服务状态未能确认完整恢复，请检查服务定义、自启和监听。${backup:+快照已保留：$backup}"
+        return 1
+    fi
+    [ -z "$backup" ] || rm -rf -- "$backup" || warn "服务快照清理失败：$backup"
+    info "已恢复操作前的 sing-box 服务状态。"
+}
+
+apply_checked_singbox_service() {
+    local action="$1" was_active=0 was_enabled=0 managed=0 backup="" unit="" failure=""
+
+    if service_manager_is_active; then was_active=1; fi
+    if service_is_enabled; then was_enabled=1; fi
+    [ -z "$(singbox_config_pids)" ] || managed=1
+    if [ "$action:$was_active:$managed" != start:0:0 ] || ! singbox_service_definition_is_current; then
+        # 这里只会改写本地服务定义，不覆盖软件包提供的 unit。
+        case "$(singbox_update_service_manager)" in
+            systemd) unit="$(singbox_update_service_path systemd-local)" || return 1 ;;
+            openrc) unit="$(singbox_update_service_path openrc)" || return 1 ;;
+            *) err "未检测到可用的服务管理器。"; return 1 ;;
+        esac
+        backup="$(mktemp -d /tmp/vpsbox-sing-box-service.XXXXXX)" || return 1
+        if ! backup_node_file_with_manifest "$unit" "$backup/unit" unit "$backup/manifest" ||
+            ! validate_node_backup_file_entry "$backup/manifest" unit "$backup/unit"; then
+            rm -rf -- "$backup"
+            err "原 sing-box 服务定义无法安全备份，已取消操作。"
+            return 1
+        fi
+    fi
+
+    ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS=("$was_enabled" "$was_active" "$managed" "$backup" "$unit")
+    if [ -n "$backup" ]; then
+        setup_service || failure="设置 sing-box 服务失败。"
+    elif [ "$was_enabled" = 0 ]; then
+        service_enable || failure="设置 sing-box 自启失败。"
+    fi
+    if [ -z "$failure" ]; then
+        ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS+=(1)
+        if [ -n "$backup" ]; then
+            restart_singbox_cleanly || failure="重启 sing-box 服务失败。"
+        else
+            service_start || failure="启动 sing-box 服务失败。"
+        fi
+    fi
+    if [ -z "$failure" ] && ! verify_current_node_runtime; then
+        failure="sing-box 未保持运行或节点端口未按协议完整监听。"
+    fi
+    if [ -n "$failure" ]; then
+        err "$failure"
+        rollback_singbox_service_action "${ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS[@]}" || true
+        return 1
+    fi
+    ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS=()
+    [ -z "$backup" ] || rm -rf -- "$backup" || warn "服务快照清理失败：$backup"
+    return 0
+}
+
 start_service_action() {
     require_no_pending_service_transaction || return 1
     if ! node_core_artifacts_present && ! node_exists; then
@@ -18813,19 +18964,7 @@ start_service_action() {
         err "sing-box 配置检查失败，已取消启动；请修正配置后重试。"
         return 1
     fi
-    if singbox_service_definition_is_current &&
-        ! service_manager_is_active &&
-        [ -z "$(singbox_config_pids)" ]; then
-        service_is_enabled || service_enable || return 1
-        service_start || return 1
-    else
-        setup_service || return 1
-        restart_singbox_cleanly || return 1
-    fi
-    if ! verify_current_node_runtime; then
-        err "sing-box 未保持运行或节点端口未按协议完整监听。"
-        return 1
-    fi
+    apply_checked_singbox_service start || return 1
     info "sing-box 服务已启动。"
 }
 
@@ -18847,12 +18986,7 @@ restart_service_action() {
         err "sing-box 配置检查失败，已取消重启；请修正配置后重试。"
         return 1
     fi
-    setup_service || return 1
-    restart_singbox_cleanly || return 1
-    if ! verify_current_node_runtime; then
-        err "sing-box 未保持运行或节点端口未按协议完整监听。"
-        return 1
-    fi
+    apply_checked_singbox_service restart || return 1
     info "sing-box 服务已重启。"
 }
 
@@ -18888,8 +19022,9 @@ singbox_summary_line() {
         echo " sing-box：未安装"
         return 0
     fi
-    version="$(singbox_version)"
-    [ -n "$version" ] && [ "$version" != "-" ] || version="版本未知"
+    if ! version="$(singbox_version)" || [ -z "$version" ] || [ "$version" = "-" ]; then
+        version="版本未知"
+    fi
     status="$(service_status_short)"
     printf ' sing-box：%s %s\n' "$version" "$status"
 }
@@ -18918,7 +19053,7 @@ node_address() {
     for protocol in vless ss; do
         if load_protocol_state "$protocol" >/dev/null 2>&1; then
             [ -n "$addresses" ] && addresses="$addresses, "
-            addresses="${addresses}${DOMAIN}:${PORT}"
+            addresses="${addresses}$(uri_host "$DOMAIN"):${PORT}"
         fi
     done
     printf '%s\n' "${addresses:--}"

@@ -109,6 +109,12 @@ test_node_host_detection_failure_falls_back_to_manual_input() {
         prompt_node_host domain "地址：" <<< $'\nnode.example.com' >"$output" 2>&1
         assert_eq "node.example.com" "$domain" "自动检测失败后应接受手动地址"
         assert_file_contains "$output" '公网 IPv4 自动检测失败，请手动输入节点连接地址。'
+
+        public_ipv4() { printf '192.0.2.10'; return 1; }
+        prompt_node_host domain "地址：" <<< $'\nmanual.example.com' >"$output" 2>&1
+        assert_eq manual.example.com "$domain"
+        assert_file_contains "$output" '公网 IPv4 自动检测失败'
+        assert_file_not_contains "$output" '自动检测到公网 IPv4'
     )
 }
 
@@ -2908,14 +2914,19 @@ test_service_restore_checks_final_state() {
         restore_singbox_service_state 0 0 ||
             fail "服务命令报错但禁用/停止目标状态已满足时应允许恢复完成"
 
-        service_start() { return 0; }
-        service_stop() { return 0; }
-        service_manager_is_active() { return 0; }
+        local running=1
+        service_start() { running=1; }
+        service_stop() { running=0; }
+        service_manager_is_active() { [ "$running" = 1 ]; }
         restart_singbox_cleanly 0 ||
             fail "仅恢复服务管理器 active 状态时不应要求匹配 vpsbox 节点进程"
         if restart_singbox_cleanly; then
             fail "服务启动命令成功但实际进程未运行时不得报告重启成功"
         fi
+        service_stop() { :; }
+        service_start() { printf 'unexpected\n' >> "$log"; }
+        if restart_singbox_cleanly 0; then fail '旧服务保持 active 时不得报告重启成功'; fi
+        [ ! -s "$log" ] || fail '旧服务仍在运行时不得再次启动'
 
         service_enable() { return 0; }
         service_is_enabled() { return 0; }
@@ -2988,6 +2999,10 @@ test_restart_service_action_keeps_full_restart() {
     (
         local log="$TEST_TMP/restart-service-full.log"
         : > "$log"
+        mock_singbox_update_service_files "$TEST_TMP/restart-units"
+        service_manager_is_active() { return 1; }
+        service_is_enabled() { return 1; }
+        singbox_config_pids() { :; }
         require_valid_node_state_if_present() { return 0; }
         node_exists() { return 0; }
         repair_node_uri_cache_best_effort() { printf '%s\n' repair >> "$log"; }
@@ -3063,6 +3078,21 @@ test_test_mode_blocks_real_service_mutation() {
         fail "测试模式不得调用真实服务启动命令"
     fi
     assert_file_contains "$TEST_TMP/service-guard.out" '测试模式禁止调用真实服务管理命令'
+    (
+        local action
+        forbid_init
+        detect_os() { forbid '测试不应进入真实软件包处理'; return 1; }
+        run_bounded_command() { forbid '测试不应执行安装命令'; }
+        download_verified_github_asset() { forbid '测试不应下载软件包'; }
+        : > "$TEST_TMP/empty.deb"
+        for action in run_singbox_installer install_singbox_package_file singbox_update_service_path; do
+            if "$action" "$TEST_TMP/empty.deb" > "$TEST_TMP/guard.out" 2>&1; then
+                fail "测试模式必须阻止 $action"
+            fi
+            assert_file_contains "$TEST_TMP/guard.out" "测试模式禁止调用真实服务管理命令：$action"
+        done
+        assert_no_forbidden
+    )
 }
 
 test_protocol_specific_listener_checks() {
@@ -4015,11 +4045,29 @@ test_first_singbox_install_prepares_dependencies_once() {
         mark_node_transaction_mutated() { return 0; }
         detect_os() { return 0; }
         run_singbox_installer() { installed=1; }
-        singbox_version() { printf '%s\n' 1.13.14; }
+        singbox_version() { printf '%s\n' "$SINGBOX_RELEASE_VERSION"; }
 
         install_singbox_for_node_transaction
         assert_eq 1 "$dependency_runs" \
             "首次安装 sing-box 不得重复执行整套依赖安装"
+    )
+}
+
+test_first_singbox_install_requires_managed_version() {
+    (
+        local installed=0 result output="$TEST_TMP/install-verification"
+        singbox_installed() { [ "$installed" = 1 ]; }
+        detect_os() { :; }
+        run_singbox_installer() { installed=1; }
+        singbox_version() {
+            if [ "$result" = mismatch ]; then printf '1.14.4\n'; else return 1; fi
+        }
+        for result in mismatch unreadable; do
+            installed=0
+            if install_singbox_if_missing > "$output" 2>&1; then fail '首次补装应核对受管版本'; fi
+            assert_file_contains "$output" '无法确认 sing-box 为受管版本'
+            assert_file_not_contains "$output" '安装完成'
+        done
     )
 }
 
@@ -4303,6 +4351,7 @@ main() {
         test_node_ca_trust_detection
         test_node_dependency_predicate_combines_commands_and_ca_trust
         test_first_singbox_install_prepares_dependencies_once
+        test_first_singbox_install_requires_managed_version
         test_node_dependency_install_is_automatic
         test_read_only_node_actions_do_not_install_dependencies
         test_singbox_update_prepares_dependencies_before_validation

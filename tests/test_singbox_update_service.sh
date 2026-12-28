@@ -562,7 +562,174 @@ test_update_snapshot_failure_prevents_installer() {
     )
 }
 
+test_update_commit_failure_respects_pending_marker() {
+    require_root_permission_semantics || return "$?"
+    local stage
+    for stage in before after; do
+        (
+            setup_service_update_case "commit-$stage"
+            case_active=0
+            run_singbox_installer() { write_update_test_binary "$SINGBOX_RELEASE_VERSION"; }
+            setup_service() { printf 'run -C managed\n' > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"; }
+            rm() {
+                if [ "$stage" = before ] && [ "$*" = "-f -- $SINGBOX_UPDATE_TRANSACTION_DIR/pending" ] &&
+                    [ ! -e "$case_root/failed-once" ]; then
+                    : > "$case_root/failed-once"
+                    return 23
+                fi
+                command rm "$@"
+            }
+            sync_node_transaction_store() {
+                [ "$stage" != after ] || singbox_update_pending
+            }
+            if update_singbox > "$case_root/output" 2>&1; then fail '更新收尾失败必须返回非零'; fi
+            assert_file_not_contains "$case_root/output" '更新完成'
+            if [ "$stage" = before ]; then
+                assert_file_contains "$case_root/output" '更新未提交'
+                assert_service_update_restored 0 1 0
+            else
+                assert_file_contains "$case_root/output" '新版已保留'
+                if singbox_update_pending; then fail '移除标记后不能留下待回滚状态'; fi
+                recover_pending_singbox_update
+                assert_eq "$SINGBOX_RELEASE_VERSION" "$(singbox_version)"
+                assert_eq 0 "$case_active"
+                assert_file_not_contains "$case_root/events" '^(start|reload)$'
+            fi
+        )
+    done
+}
+
+test_update_failure_does_not_replace_binary_while_still_active() {
+    require_root_permission_semantics || return "$?"
+    (
+        setup_service_update_case active-after-stop
+        case_failure=late
+        service_stop() { return 0; }
+        if update_singbox > "$case_root/output" 2>&1; then fail '无法停服不得报告恢复成功'; fi
+        assert_file_contains "$case_root/output" '拒绝在运行中覆盖二进制'
+        assert_eq 1.13.14 "$(singbox_version)"
+        singbox_update_transaction_valid || fail '停服失败应保留恢复材料'
+        service_stop() { case_active=0; case_managed=0; }
+        recover_pending_singbox_update > "$case_root/retry" 2>&1
+        assert_service_update_restored 1 1 0
+    )
+}
+
+test_update_rejects_version_output_on_command_failure() {
+    require_root_permission_semantics || return "$?"
+    (
+        setup_service_update_case invalid-version
+        run_singbox_installer() {
+            write_update_test_binary "$SINGBOX_RELEASE_VERSION"
+            printf 'exit 23\n' >> "$case_binary"
+        }
+        if update_singbox > "$case_root/output" 2>&1; then fail '版本命令失败时不得提交更新'; fi
+        assert_file_contains "$case_root/output" '安装后的 sing-box 版本异常'
+        assert_service_update_restored 1 1 0
+        printf 'exit 23\n' >> "$case_binary"
+        if singbox_binary_version_at "$case_binary" > "$case_root/version"; then fail '不能信任失败的版本命令'; fi
+        assert_empty_file "$case_root/version"
+        singbox_summary_line > "$case_root/summary"
+        assert_file_contains "$case_root/summary" '版本未知'
+        if update_singbox > "$case_root/retry" 2>&1; then fail '读取旧版本失败应中止'; fi
+        assert_file_contains "$case_root/retry" '无法识别当前 sing-box 版本'
+    )
+}
+
+test_menu_start_failure_restores_stopped_service() {
+    require_root_permission_semantics || return "$?"
+    local mode
+    for mode in light missing start-failed; do
+        (
+            setup_service_update_case "start-$mode"
+            case_enabled=0 case_active=0
+            ensure_node_runtime_commands() { :; }
+            singbox_service_definition_is_current() { [ "$mode" != missing ]; }
+            if [ "$mode" = missing ]; then rm "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"; fi
+            setup_service() {
+                printf 'run -C managed\n' > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+                service_enable
+            }
+            service_start() {
+                case_active=1 case_managed=1
+                [ "$mode" != start-failed ]
+            }
+            verify_current_node_runtime() { return 1; }
+            if start_service_action > "$case_root/output" 2>&1; then fail '启动失败必须返回非零'; fi
+            assert_file_contains "$case_root/output" '已恢复操作前的 sing-box 服务状态'
+            assert_eq 0 "$case_active"
+            assert_eq 0 "$case_managed"
+            assert_eq 0 "$case_enabled"
+            if [ "$mode" = missing ]; then
+                [ ! -e "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" ] || fail '不得留下新增的服务定义'
+            else
+                assert_empty_file "$case_root/events" '轻量启动失败不应重写服务定义'
+            fi
+        )
+    done
+}
+
+test_menu_restart_failure_restores_service_definition_and_state() {
+    require_root_permission_semantics || return "$?"
+    local mode
+    for mode in setup custom managed; do
+        (
+            setup_service_update_case "restart-$mode"
+            case_enabled=0
+            ensure_node_runtime_commands() { :; }
+            if [ "$mode" = managed ]; then
+                case_managed=1
+                printf 'run -C previous\n' > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+                cp -a "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" "$case_root/original"
+            fi
+            setup_service() {
+                printf 'run -C managed\n' > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+                service_enable
+                [ "$mode" != setup ]
+            }
+            verify_current_node_runtime() {
+                printf 'verify\n' >> "$case_root/events"
+                cmp -s "$case_root/original" "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
+            }
+            if restart_service_action > "$case_root/output" 2>&1; then fail '重启失败必须返回非零'; fi
+            assert_file_contains "$case_root/output" '已恢复操作前的 sing-box 服务状态'
+            if [ "$mode" = managed ]; then
+                assert_service_update_restored 1 0 1
+                assert_eq 2 "$(grep -c '^verify$' "$case_root/events")" '恢复后必须再次验收原受管监听'
+            else
+                assert_service_update_restored 1 0 0
+                if [ "$mode" = setup ]; then
+                    assert_file_not_contains "$case_root/events" '^start$' '设置失败不应中断原实例'
+                fi
+            fi
+        )
+    done
+}
+
+test_menu_restart_interruption_restores_service() {
+    require_root_permission_semantics || return "$?"
+    (
+        setup_service_update_case interrupted-restart
+        ensure_node_runtime_commands() { :; }
+        setup_service() { printf 'run -C managed\n' > "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"; }
+        verify_current_node_runtime() { exit 130; }
+        local status=0
+        ( trap cleanup_vpsbox_runtime_service_transactions EXIT; restart_service_action ) \
+            > "$case_root/output" 2>&1 || status=$?
+        assert_eq 130 "$status"
+        assert_file_contains "$case_root/output" '已恢复操作前的 sing-box 服务状态'
+        cmp -s "$case_root/original" "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" || fail '中断后服务定义未恢复'
+        assert_eq 2 "$(grep -c '^start$' "$case_root/events")"
+    )
+}
+
 tests=(
+    test_update_commit_failure_respects_pending_marker
+    test_update_failure_does_not_replace_binary_while_still_active
+    test_update_rejects_version_output_on_command_failure
+    test_menu_start_failure_restores_stopped_service
+    test_menu_restart_failure_restores_service_definition_and_state
+    test_menu_restart_interruption_restores_service
     test_update_failure_restores_original_service_matrix
     test_update_package_rollback_restores_custom_service
     test_update_service_snapshot_recovers_on_next_start
