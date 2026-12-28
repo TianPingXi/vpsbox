@@ -39,8 +39,10 @@ test_versions_cache_and_manual_refresh() {
 test_versions_failure_and_stale_cache() {
     (
         version_case failure
+        singbox_version() { printf '%s\n' "$SINGBOX_RELEASE_VERSION"; }
         version_failure=1
         singbox_version_advice
+        assert_eq WARN "$SINGBOX_NOTICE_LEVEL"
         [[ "$SINGBOX_NOTICE" == *无法确认* ]] || fail '失败不得报告已经最新'
         check_singbox_latest_version
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")" '失败应限频'
@@ -52,6 +54,7 @@ test_versions_failure_and_stale_cache() {
         version_failure=1
         singbox_version_advice 1
         assert_eq stale "$SINGBOX_LATEST_STATUS"
+        assert_eq WARN "$SINGBOX_NOTICE_LEVEL"
         [[ "$SINGBOX_NOTICE" == *旧缓存* && "$SINGBOX_NOTICE" == *检查时间* ]] || fail '旧缓存必须标注'
     )
 }
@@ -97,15 +100,59 @@ test_versions_stale_expiry_and_future_clock() {
     )
 }
 
+setup_version_self_check() {
+    version_case "$1"
+    node_core_artifacts_present() { return 1; }
+    singbox_installed() { return 0; }
+    protocol_node_status() { printf 'absent\n'; }
+    node_uri_artifacts_present() { return 1; }
+    egress_policy_summary() { echo 已关闭; }
+    ip_outbound_policy_summary() { echo 默认; }
+}
+
+test_versions_self_check_skips_missing_binary() {
+    (
+        setup_version_self_check missing
+        local out="$VPSBOX_STATE_DIR/output"
+        singbox_installed() { return 1; }
+        singbox_version() { echo -; }
+        version_result=1.14.11
+        self_check_node_stack > "$out"
+        assert_file_contains "$out" 'INFO.*sing-box.*未安装'
+        assert_file_not_contains "$out" 'sing-box 版本|上游稳定版'
+
+        node_core_artifacts_present() { return 0; }
+        require_valid_node_state_if_present() { :; }
+        self_check_node_stack > "$out"
+        assert_file_contains "$out" 'FAIL.*sing-box.*未安装，现有节点无法运行'
+        assert_file_not_contains "$out" 'sing-box 版本|上游稳定版'
+        assert_empty_file "$VPSBOX_STATE_DIR/calls" '未安装时一键检测不得查询上游'
+
+        show_singbox_version_advice 1 > "$out"
+        assert_file_contains "$out" '上游稳定版：v1\.14\.11'
+        assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")" '管理菜单仍可主动刷新'
+    )
+}
+
+test_versions_self_check_upstream_only_is_info() {
+    (
+        setup_version_self_check upstream
+        local out="$VPSBOX_STATE_DIR/output" CHECK_WARN_COUNT=0
+        singbox_version() { printf '%s\n' "$SINGBOX_RELEASE_VERSION"; }
+        version_result=1.14.11
+        self_check_node_stack > "$out"
+        assert_file_contains "$out" 'OK.*sing-box.*1\.14\.9'
+        assert_file_contains "$out" 'INFO.*sing-box 版本.*受管：v1\.14\.9.*上游稳定版：v1\.14\.11.*尚未纳入'
+        assert_file_not_contains "$out" '可通过菜单更新'
+        assert_eq 0 "$CHECK_WARN_COUNT" '只有上游版本较新时不应计入警告'
+    )
+}
+
 test_versions_self_check_uses_shared_notice() {
     (
-        version_case selfcheck
-        node_core_artifacts_present() { return 1; }
-        singbox_installed() { return 0; }
-        protocol_node_status() { printf 'absent\n'; }
-        node_uri_artifacts_present() { return 1; }
+        setup_version_self_check selfcheck
         self_check_node_stack > "$VPSBOX_STATE_DIR/output"
-        assert_file_contains "$VPSBOX_STATE_DIR/output" 'sing-box 版本.*受管：v1\.14\.9.*上游稳定版：v1\.14\.9'
+        assert_file_contains "$VPSBOX_STATE_DIR/output" 'WARN.*sing-box 版本.*受管：v1\.14\.9.*可通过菜单更新.*上游稳定版：v1\.14\.9'
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")"
     )
 }
@@ -137,6 +184,8 @@ main() {
         test_versions_failure_and_stale_cache \
         test_versions_reject_invalid_data_and_links \
         test_versions_stale_expiry_and_future_clock \
+        test_versions_self_check_skips_missing_binary \
+        test_versions_self_check_upstream_only_is_info \
         test_versions_self_check_uses_shared_notice \
         test_versions_upstream_parser_rejects_nonstable_metadata
 }

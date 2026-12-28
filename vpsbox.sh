@@ -1706,7 +1706,7 @@ singbox_version_advice() {
             stamp="$(date -u -d "@$SINGBOX_LATEST_CHECKED" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || printf '%s' "$SINGBOX_LATEST_CHECKED")"
             SINGBOX_NOTICE+="；上游稳定版：v$SINGBOX_LATEST_VERSION（检查时间：$stamp）"
             if version_is_newer "$SINGBOX_LATEST_VERSION" "$SINGBOX_RELEASE_VERSION"; then
-                SINGBOX_NOTICE_LEVEL=WARN
+                # 上游新版本尚不能通过菜单安装，仅补充说明，保留已有告警级别。
                 SINGBOX_NOTICE+="；尚未纳入本版受管范围"
             fi
             if [ "$SINGBOX_LATEST_STATUS" = stale ]; then
@@ -17480,13 +17480,13 @@ self_check_node_stack() {
         else
             check_warn "sing-box" "已安装，版本无法读取"
         fi
+        singbox_version_advice
+        check_row "$SINGBOX_NOTICE_LEVEL" "sing-box 版本" "$SINGBOX_NOTICE"
     elif [ "$has_node_artifacts" = "1" ]; then
         check_fail "sing-box" "未安装，现有节点无法运行"
     else
         check_info "sing-box" "未安装"
     fi
-    singbox_version_advice
-    check_row "$SINGBOX_NOTICE_LEVEL" "sing-box 版本" "$SINGBOX_NOTICE"
     local policy_summary
     if policy_summary="$(egress_policy_summary)"; then
         check_info "回国流量限制" "$policy_summary"
