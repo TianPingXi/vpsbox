@@ -297,6 +297,89 @@ test_snapshot_runtime_probe_recognizes_partial_table() {
     assert_file_contains "$table_file" 'chain partial'
 }
 
+test_rollback_requires_confirmed_absence() {
+    (
+        local snapshot="" fault
+        reset_firewall_case verify-absence
+        local TEST_TMP="$CASE_DIR/mock"
+        write_mock_commands
+        firewall_create_rollback_snapshot snapshot 22
+        cat > "$TEST_TMP/bin/nft" <<'EOF'
+#!/bin/sh
+case "$*" in
+    'list tables')
+        [ "$MOCK_FAULT" != unreadable ] || exit 1
+        if [ "$MOCK_FAULT" = present ]; then echo 'table inet vpsbox'; fi
+        echo 'table inet other' ;;
+    *) exit 1 ;;
+esac
+EOF
+        for fault in unreadable present; do
+            if MOCK_FAULT="$fault" sh "$snapshot/rollback.sh" --now; then fail "不能确认移除时误报成功 $fault"; fi
+            [ -f "$snapshot/rollback-failed" ] && [ ! -e "$snapshot/rolled-back" ] || fail '应保留失败快照'
+        done
+        if [ -d /run/systemd/system ]; then
+            cat > "$TEST_TMP/bin/systemctl" <<'EOF'
+#!/bin/sh
+case "$1" in
+    "$MOCK_FAULT") exit 4 ;;
+    is-enabled) echo disabled; exit 1 ;;
+    is-active) echo inactive; exit 3 ;;
+esac
+EOF
+            for fault in is-active is-enabled; do
+                if MOCK_FAULT="$fault" sh "$snapshot/rollback.sh" --now; then fail "未知服务状态误报成功 $fault"; fi
+            done
+        fi
+        MOCK_FAULT=none sh "$snapshot/rollback.sh" --now
+        [ -e "$snapshot/rolled-back" ] && [ ! -e "$snapshot/rollback-failed" ] || fail '能确认已移除后应允许重试'
+    )
+}
+
+test_rollback_replaces_table_in_one_batch() {
+    (
+        local snapshot=""
+        reset_firewall_case table-batch
+        local TEST_TMP="$CASE_DIR/mock"
+        write_mock_commands
+        write_managed_firewall_fixture
+        export MOCK_TABLE="$FIREWALL_CONFIG" MOCK_LOG="$CASE_DIR/commands"
+        cat > "$TEST_TMP/bin/nft" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MOCK_LOG"
+case "$1" in
+    list) cat "$MOCK_TABLE" ;;
+    -c) [ "$2" = -f ] && [ -s "$3" ] && [ "${MOCK_FAULT:-}" != check ] ;;
+    -f) [ "${MOCK_FAULT:-}" != apply ] ;;
+    *) exit 1 ;;
+esac
+EOF
+        if [ -d /run/systemd/system ]; then
+            cat > "$TEST_TMP/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MOCK_LOG"
+case "$1" in
+    is-enabled) echo enabled ;;
+    is-active) echo active ;;
+esac
+EOF
+        fi
+        if MOCK_FAULT=check firewall_create_rollback_snapshot snapshot 2222; then fail '不得接受预检失败的快照'; fi
+        firewall_create_rollback_snapshot snapshot 2222
+        assert_eq $'add table inet vpsbox\ndelete table inet vpsbox' "$(head -n2 "$snapshot/table.nft")"
+        assert_file_contains "$snapshot/table.nft" 'tcp dport \{ 22, 2222 \} accept'
+        : > "$MOCK_LOG"
+        if MOCK_FAULT=check sh "$snapshot/rollback.sh" --now; then fail '恢复前预检失败不得继续'; fi
+        assert_file_not_contains "$MOCK_LOG" '^-f |^delete |^restart |^start '
+        if MOCK_FAULT=apply sh "$snapshot/rollback.sh" --now; then fail '加载失败不得提交恢复标记'; fi
+        [ -f "$snapshot/rollback-failed" ] || fail '加载失败未保留失败标记'
+        sh "$snapshot/rollback.sh" --now
+        assert_file_contains "$MOCK_LOG" '^-f .*/table.nft$'
+        assert_file_not_contains "$MOCK_LOG" '^delete |^restart ' '恢复时不能单独删除仍生效的表'
+        [ -e "$snapshot/rolled-back" ] || fail '重试恢复失败'
+    )
+}
+
 test_natural_timeout_rolls_back_snapshot() {
     local snapshot="" watchdog original="$TEST_TMP/natural-timeout-original.nft"
 
@@ -725,6 +808,8 @@ main() {
         test_snapshot_rejects_unknown_capture_states
         test_snapshot_accepts_confirmed_negative_service_states
         test_snapshot_runtime_probe_recognizes_partial_table
+        test_rollback_requires_confirmed_absence
+        test_rollback_replaces_table_in_one_batch
         test_natural_timeout_rolls_back_snapshot
         test_hup_does_not_cancel_timeout_rollback
         test_enabled_active_service_state_is_restored

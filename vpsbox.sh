@@ -13464,6 +13464,10 @@ firewall_install_state() {
 firewall_runtime_state() {
     if firewall_runtime_enabled; then
         echo "运行中"
+    elif command -v nft >/dev/null 2>&1 && ! firewall_confirm_table_absent; then
+        echo "无法确认"
+    elif [ -f "$FIREWALL_CONFIG" ] && ! command -v nft >/dev/null 2>&1; then
+        echo "无法确认"
     elif [ -f "$FIREWALL_CONFIG" ]; then
         echo "配置存在但未运行"
     elif [ -e "$FIREWALL_SYSTEMD_UNIT" ] ||
@@ -13476,7 +13480,14 @@ firewall_runtime_state() {
 }
 
 firewall_persistence_state() {
-    firewall_persistence_enabled && echo "已启用" || echo "未启用"
+    local persistence
+    if ! firewall_snapshot_persistence_state persistence; then
+        echo "无法确认"
+    elif [ "$persistence" = enabled ]; then
+        echo "已启用"
+    else
+        echo "未启用"
+    fi
 }
 
 firewall_native_service_enabled() {
@@ -15355,10 +15366,17 @@ firewall_create_rollback_snapshot() {
         rm -rf "$build_dir"
         return 1
     fi
-    if [ -e "$build_dir/table.present" ] &&
-        ! firewall_write_ssh_safe_snapshot "$build_dir/table.nft" "$build_dir/table.nft" "$ssh_ports"; then
-        rm -rf "$build_dir"
-        return 1
+    if [ -e "$build_dir/table.present" ]; then
+        # 内核导出的表不含替换指令。先补齐 SSH，再将建表、删除和恢复合为一次提交。
+        # 不可加载的快照不能作为临时应用的回滚保障。
+        if ! firewall_write_ssh_safe_snapshot "$build_dir/table.nft" "$build_dir/table.nft" "$ssh_ports" ||
+            ! { printf '%s\n' 'add table inet vpsbox' 'delete table inet vpsbox' &&
+                cat "$build_dir/table.nft"; } > "$build_dir/restore.nft" ||
+            ! nft -c -f "$build_dir/restore.nft" ||
+            ! mv -f "$build_dir/restore.nft" "$build_dir/table.nft"; then
+            rm -rf "$build_dir"
+            return 1
+        fi
     fi
     if [ "$persistence_state" = "enabled" ]; then
         : > "$build_dir/service.enabled" || {
@@ -15545,6 +15563,11 @@ restore_file() {
     fi
 }
 
+if [ -e "\$dir/table.present" ] && ! "\$nft" -c -f "\$dir/table.nft"; then
+    : > "\$dir/rollback-failed"
+    exit 1
+fi
+
 restore_file config '$FIREWALL_CONFIG' || failed=1
 restore_file state '$FIREWALL_STATE_FILE' || failed=1
 restore_file systemd-unit '$FIREWALL_SYSTEMD_UNIT' || failed=1
@@ -15557,14 +15580,25 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl is-enabled --quiet '$FIREWALL_SERVICE_NAME' 2>/dev/null || failed=1
     else
         run_limited systemctl disable '$FIREWALL_SERVICE_NAME' >/dev/null 2>&1 || true
-        systemctl is-enabled --quiet '$FIREWALL_SERVICE_NAME' 2>/dev/null && failed=1
+        case "\$(systemctl is-enabled '$FIREWALL_SERVICE_NAME' 2>/dev/null)" in
+            disabled|not-found) ;;
+            *) failed=1 ;;
+        esac
     fi
     if [ -e "\$dir/service.active" ]; then
-        run_limited systemctl restart '$FIREWALL_SERVICE_NAME' || failed=1
+        # 已运行的 oneshot 服务由下方快照直接恢复规则。restart 会先执行删表的 ExecStop。
+        if [ -e "\$dir/table.present" ]; then
+            run_limited systemctl start '$FIREWALL_SERVICE_NAME' || failed=1
+        else
+            run_limited systemctl restart '$FIREWALL_SERVICE_NAME' || failed=1
+        fi
         systemctl is-active --quiet '$FIREWALL_SERVICE_NAME' 2>/dev/null || failed=1
     else
         run_limited systemctl stop '$FIREWALL_SERVICE_NAME' >/dev/null 2>&1 || true
-        systemctl is-active --quiet '$FIREWALL_SERVICE_NAME' 2>/dev/null && failed=1
+        case "\$(systemctl is-active '$FIREWALL_SERVICE_NAME' 2>/dev/null)" in
+            inactive|failed) ;;
+            *) failed=1 ;;
+        esac
     fi
 elif command -v rc-update >/dev/null 2>&1; then
     if [ -e "\$dir/service.enabled" ]; then
@@ -15585,12 +15619,16 @@ else
     failed=1
 fi
 
-"\$nft" delete table inet vpsbox >/dev/null 2>&1 || true
 if [ -e "\$dir/table.present" ]; then
     "\$nft" -f "\$dir/table.nft" || failed=1
     "\$nft" list table inet vpsbox >/dev/null 2>&1 || failed=1
-elif "\$nft" list table inet vpsbox >/dev/null 2>&1; then
-    failed=1
+else
+    "\$nft" delete table inet vpsbox >/dev/null 2>&1 || true
+    # 单表查询失败既可能是表不存在，也可能是查询本身失败。
+    tables="\$("\$nft" list tables)" || failed=1
+    printf '%s\n' "\$tables" | awk '
+        \$1 == "table" && \$2 == "inet" && \$3 == "vpsbox" { exit 1 }
+    ' || failed=1
 fi
 
 if [ "\$failed" -eq 0 ]; then
@@ -15693,21 +15731,18 @@ firewall_finish_commit() {
     return 0
 }
 
-firewall_apply_config_file() {
-    local config="$1" table_existed=0
+firewall_config_batch() {
+    # 受管文件以 delete table 开始。将幂等建表放进同一批次，预检无需先改动内核，
+    # 也不会在表查询失败时把原有规则误当成临时表删除。
+    [ -s "$1" ] || return 1
+    printf '%s\n' 'add table inet vpsbox' || return 1
+    cat -- "$1"
+}
 
-    firewall_runtime_enabled && table_existed=1
-    if [ "$table_existed" -eq 0 ]; then
-        nft add table inet vpsbox || return 1
-    fi
-    if ! nft -c -f "$config"; then
-        [ "$table_existed" -eq 1 ] || nft delete table inet vpsbox >/dev/null 2>&1 || true
-        return 1
-    fi
-    if ! nft -f "$config"; then
-        [ "$table_existed" -eq 1 ] || nft delete table inet vpsbox >/dev/null 2>&1 || true
-        return 1
-    fi
+firewall_apply_config_file() {
+    local batch
+    batch="$(firewall_config_batch "$1")" || return 1
+    nft -c -f - <<< "$batch" && nft -f - <<< "$batch"
 }
 
 firewall_enable_persistence() {
@@ -15924,7 +15959,7 @@ commit_firewall_apply_candidate() {
 
 firewall_apply_desired_state() {
     local work_dir="" rollback_dir="" answer service_file="" service_target="" service_mode=""
-    local detect_status requested_extra_tcp="" requested_extra_udp="" override_extra_ports=0
+    local detect_status requested_extra_tcp="" requested_extra_udp="" override_extra_ports=0 preview
 
     if [ "$#" -eq 2 ]; then
         requested_extra_tcp="$1"
@@ -15948,6 +15983,7 @@ firewall_apply_desired_state() {
         info "当前防火墙规则与端口状态一致，无需更新。"
         return 0
     fi
+    preview="$(firewall_write_config /dev/stdout)" || return 1
     firewall_show_port_summary
     read -r -p "确认应用以上规则？请输入 YES：" answer || return 1
     [ "$answer" = "YES" ] || { info "已取消，未修改防火墙。"; return 0; }
@@ -15962,6 +15998,12 @@ firewall_apply_desired_state() {
 
     prepare_firewall_apply_candidate \
         work_dir service_file service_target service_mode || return 1
+    # 比对实际规则，覆盖摘要中合并展示的 Docker 地址族和转发接口。
+    if ! cmp -s "$work_dir/firewall.nft" - <<< "$preview"; then
+        rm -rf -- "$work_dir"
+        err "确认前后防火墙规则不一致，未应用变更。请重新执行并核对放行端口。"
+        return 1
+    fi
     arm_firewall_apply_rollback "$work_dir" rollback_dir || return 1
     apply_firewall_candidate_runtime "$work_dir" "$rollback_dir" || return 1
     commit_firewall_apply_candidate \
@@ -16722,16 +16764,21 @@ firewall_build_config_with_added_ports() {
 }
 
 firewall_check_config_file() {
-    local config="$1" table_existed=0 status=0
+    local batch
+    batch="$(firewall_config_batch "$1")" || return 1
+    nft -c -f - <<< "$batch" >/dev/null 2>&1
+}
 
-    command -v nft >/dev/null 2>&1 || return 1
-    nft list table inet vpsbox >/dev/null 2>&1 && table_existed=1
-    if [ "$table_existed" -eq 0 ] && ! nft add table inet vpsbox; then
-        return 1
-    fi
-    nft -c -f "$config" >/dev/null 2>&1 || status=1
-    [ "$table_existed" -eq 1 ] || nft delete table inet vpsbox >/dev/null 2>&1 || true
-    return "$status"
+firewall_live_direct_ports_match() {
+    local input="$1" protocol disk live
+
+    # 轻量更新从磁盘重建整张表，不能悄悄撤掉仅在运行态放行的 SSH 等端口。
+    nft -nn list chain inet vpsbox input > "$input" 2>/dev/null || return 1
+    for protocol in tcp udp; do
+        disk="$(firewall_config_direct_ports "$FIREWALL_CONFIG" "$protocol")" || return 1
+        live="$(firewall_config_direct_ports "$input" "$protocol")" || return 1
+        [ "$disk" = "$live" ] || return 1
+    done
 }
 
 firewall_live_added_ports_match() {
@@ -16761,7 +16808,12 @@ firewall_apply_added_ports() {
 
     case "$protocols" in tcp|udp|both) ;; *) return 2 ;; esac
     firewall_recover_pending_rollbacks || return 1
-    firewall_runtime_enabled && was_runtime=1
+    if firewall_runtime_enabled; then
+        was_runtime=1
+    elif ! firewall_confirm_table_absent; then
+        err "无法确认主机防火墙运行状态，已取消新增端口。"
+        return 1
+    fi
     firewall_managed_file_is_secure "$FIREWALL_CONFIG" || {
         err "当前防火墙配置不是安全的 vpsbox 受管文件；请使用 [1] 一键开启/更新防火墙。"
         return 1
@@ -16793,6 +16845,11 @@ firewall_apply_added_ports() {
     if ! firewall_config_keeps_tcp_ports "$new_config" "$old_direct_tcp"; then
         rm -rf "$work_dir"
         err "新增端口后的配置未保留原有 TCP 放行端口，已拒绝应用。"
+        return 1
+    fi
+    if [ "$was_runtime" -eq 1 ] && ! firewall_live_direct_ports_match "$work_dir/input.nft"; then
+        rm -rf "$work_dir"
+        err "无法确认当前入站端口与磁盘配置一致，请先使用 [1] 一键开启/更新防火墙。"
         return 1
     fi
     if ! firewall_begin_additive_transaction "$old_direct_tcp" "$was_runtime"; then
@@ -16991,14 +17048,16 @@ firewall_read_live_allowed_ports() {
 firewall_view_rules() {
     local runtime_state persistence_state
 
-    if firewall_runtime_enabled; then
-        runtime_state="运行中"
+    runtime_state="$(firewall_runtime_state)" || return 1
+    if [ "$runtime_state" = "无法确认" ]; then
+        err "无法确认当前 nftables 规则表状态，已停止显示放行端口。"
+        return 1
+    elif [ "$runtime_state" = "运行中" ]; then
         if ! firewall_read_live_allowed_ports; then
             err "无法可靠读取当前 nftables 放行规则。"
             return 1
         fi
     else
-        runtime_state="$(firewall_runtime_state)"
         FW_LIVE_INPUT_TCP=""
         FW_LIVE_INPUT_UDP=""
         FW_LIVE_DOCKER_TCP=""
@@ -17244,19 +17303,19 @@ firewall_menu() {
         done
         node_tcp="${node_tcp:--}"
         node_udp="${node_udp:--}"
-        docker_tcp="-"
-        docker_udp="-"
-        if firewall_docker_available; then
-            if firewall_detect_docker_ports; then
-                docker_tcp="${FW_DOCKER_PUBLIC_TCP:--}"
-                docker_udp="${FW_DOCKER_PUBLIC_UDP:--}"
-            fi
-        elif command -v docker >/dev/null 2>&1; then
+        # 先校验 Docker 连接指向本机，再探测 daemon。采集失败不能沿用上次的代理端口。
+        if firewall_detect_docker_ports 2>/dev/null; then
+            docker_tcp="${FW_DOCKER_PUBLIC_TCP:--}"
+            docker_udp="${FW_DOCKER_PUBLIC_UDP:--}"
+        elif [ "$?" -eq 2 ]; then
             docker_tcp="daemon 不可用"
             docker_udp="daemon 不可用"
+        else
+            docker_tcp="无法确认"
+            docker_udp="无法确认"
         fi
-        public_tcp="-"
-        public_udp="-"
+        public_tcp="无法确认"
+        public_udp="无法确认"
         if firewall_detect_public_listeners 2>/dev/null; then
             ssh_known="$(normalize_port_csv "$ssh_ports" 2>/dev/null || true)"
             node_tcp_known="$(normalize_port_csv "$node_tcp" 2>/dev/null || true)"

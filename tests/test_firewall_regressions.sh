@@ -614,6 +614,59 @@ test_view_rules_inactive_reports_no_live_ports_without_scanning() {
     )
 }
 
+test_view_rules_distinguishes_missing_and_unknown_table() {
+    (
+        local probe out="$TEST_TMP/unknown-table"
+        FIREWALL_CONFIG="$TEST_TMP/configured.nft"
+        : > "$FIREWALL_CONFIG"
+        firewall_snapshot_persistence_state() { return 1; }
+        nft() {
+            [ "$*" = 'list tables' ] || return 1
+            case "$probe" in
+                failed) return 1 ;;
+                partial) echo 'table inet vpsbox' ;;
+                absent) echo 'table inet other' ;;
+            esac
+        }
+        for probe in failed partial; do
+            if firewall_view_rules > "$out" 2>&1; then fail "无法判明状态时不应显示空列表 $probe"; fi
+            assert_file_contains "$out" '无法确认'
+            assert_file_not_contains "$out" '当前没有正在生效|主机入站'
+        done
+        probe=absent
+        firewall_view_rules > "$out"
+        assert_file_contains "$out" '防火墙：配置存在但未运行'
+        assert_file_contains "$out" '开机加载：无法确认'
+    )
+}
+
+test_firewall_menu_distinguishes_scan_failure_from_empty() {
+    (
+        local out="$TEST_TMP/menu-scan" scan_status
+        forbid_init
+        FIREWALL_CONFIG="$TEST_TMP/unused.nft"
+        firewall_load_menu_state() { :; }
+        firewall_runtime_state() { echo 未启用; }
+        firewall_persistence_state() { echo 未启用; }
+        ssh_effective_ports_csv() { echo 22; }
+        load_protocol_state() { return 1; }
+        clear() { :; }
+        docker() { forbid '不应访问未经确认的 Docker 端点'; }
+        docker_with_timeout() { forbid '不应访问未经确认的 Docker 端点'; }
+        collect_listening_sockets() { return "$scan_status"; }
+        scan_status=1
+        DOCKER_HOST=tcp://example.invalid:2375 firewall_menu <<< 0 > "$out"
+        assert_no_forbidden '菜单在检查连接之前探测了 Docker'
+        assert_file_contains "$out" 'Docker TCP：无法确认'
+        assert_file_contains "$out" '其他公网 UDP：无法确认'
+        scan_status=0
+        firewall_detect_docker_ports() { return 2; }
+        firewall_menu <<< 0 > "$out"
+        assert_file_contains "$out" 'Docker TCP：daemon 不可用'
+        assert_file_contains "$out" '其他公网 UDP：-$'
+    )
+}
+
 test_view_rules_accepts_normalized_forward_priority_expression() {
     (
         local output="$TEST_TMP/firewall-normalized-forward-priority.out"
@@ -1387,6 +1440,46 @@ test_second_firewall_scan_can_become_noop_before_mutation() {
     )
 }
 
+test_confirmation_rejects_changed_firewall_rules() {
+    (
+        local change scan
+        forbid_init
+        RUNTIME_DIR="$TEST_TMP/confirm-drift"
+        mkdir -p "$RUNTIME_DIR"
+        prepare_firewall_apply_environment() { :; }
+        firewall_load_state() { FW_EXTRA_TCP=""; FW_EXTRA_UDP=""; }
+        firewall_detect_managed_ports() { FW_SSH_PORTS=22; scan=$((scan + 1)); }
+        firewall_detect_docker_ports() {
+            FW_DOCKER_BRIDGES=docker0
+            FW_DOCKER_PUBLIC_TCP=8080
+            FW_DOCKER_PUBLIC4_TCP=8080
+            FW_DOCKER_PUBLIC6_TCP=""
+            if [ "$change:$scan" = docker:2 ]; then
+                FW_DOCKER_PUBLIC4_TCP=""
+                FW_DOCKER_PUBLIC6_TCP=8080
+            fi
+        }
+        firewall_detect_public_listeners() {
+            FW_PUBLIC_TCP=8000
+            if [ "$change:$scan" = listener:2 ]; then FW_PUBLIC_TCP=8000,9000; fi
+        }
+        firewall_desired_state_is_current() { return 1; }
+        ensure_change_store() { :; }
+        is_systemd() { return 0; }
+        firewall_write_service_definition() { echo service > "$1"; }
+        arm_firewall_apply_rollback() { forbid '规则变化后不得启动防火墙事务'; }
+        for change in listener docker; do
+            scan=0
+            if firewall_apply_desired_state <<< YES > "$TEST_TMP/drift.out" 2>&1; then
+                fail "不得应用未经确认的规则变化 $change"
+            fi
+            assert_file_contains "$TEST_TMP/drift.out" '确认前后防火墙规则不一致'
+            assert_eq '' "$(ls -A "$RUNTIME_DIR")" '应清理取消的候选配置'
+        done
+        assert_no_forbidden '确认后仍应用了变化的规则'
+    )
+}
+
 test_firewall_noop_requires_complete_managed_state() {
     (
         local case_dir="$TEST_TMP/firewall-current-state"
@@ -1836,11 +1929,79 @@ test_extra_port_remove_and_clear_commit_expected_state() {
             [ "$desired_checks" -eq 2 ]
         }
         firewall_show_port_summary() { :; }
-        read() { printf -v "${@: -1}" '%s' YES; }
-
-        firewall_apply_desired_state 80 53 >/dev/null
+        firewall_apply_desired_state 80 53 <<< YES >/dev/null
         assert_eq 2 "$load_calls" "确认前后都应重新读取防火墙状态"
         assert_eq 2 "$desired_checks" "两次实时采集后都必须重新应用用户请求的额外端口"
+    )
+}
+
+test_firewall_preflight_never_modifies_kernel_table() {
+    (
+        local config="$TEST_TMP/preflight.nft" log="$TEST_TMP/preflight.log" reject=0
+        FW_ALLOWED_TCP=22
+        firewall_write_config "$config"
+        nft() {
+            printf '%s\n' "$*" >> "$log"
+            case "$*" in
+                '-c -f -') cat > "$TEST_TMP/checked"; [ "$reject" = 0 ] ;;
+                '-f -') cat > "$TEST_TMP/applied" ;;
+                *) return 1 ;;
+            esac
+        }
+        firewall_check_config_file "$config"
+        assert_eq '-c -f -' "$(cat "$log")" '预检只允许校验批次'
+        { echo 'add table inet vpsbox'; cat "$config"; } > "$TEST_TMP/expected"
+        cmp "$TEST_TMP/expected" "$TEST_TMP/checked"
+        reject=1
+        if firewall_apply_config_file "$config"; then fail '预检失败时必须拒绝应用'; fi
+        assert_eq $'-c -f -\n-c -f -' "$(cat "$log")" '预检失败不得增删表'
+        reject=0
+        firewall_apply_config_file "$config"
+        cmp "$TEST_TMP/checked" "$TEST_TMP/applied"
+    )
+}
+
+test_lightweight_add_rejects_live_port_drift() {
+    (
+        local fault
+        forbid_init
+        RUNTIME_DIR="$TEST_TMP/add-drift"
+        mkdir -p "$RUNTIME_DIR"
+        FIREWALL_CONFIG="$RUNTIME_DIR/fw.nft"
+        FIREWALL_STATE_FILE="$RUNTIME_DIR/fw.env"
+        FW_ALLOWED_TCP=22
+        FW_ALLOWED_UDP=5353
+        firewall_write_config "$FIREWALL_CONFIG"
+        firewall_write_state_file "$FIREWALL_STATE_FILE"
+        FW_EXTRA_TCP=9000
+        firewall_recover_pending_rollbacks() { :; }
+        firewall_managed_file_is_secure() { :; }
+        firewall_state_file_is_secure() { :; }
+        prepare_runtime_dir() { :; }
+        firewall_begin_additive_transaction() { forbid '运行态不明或端口不符时不能开始事务'; }
+        nft() {
+            case "$*" in
+                'list table inet vpsbox') [ "$fault" != unknown ] ;;
+                'list chain inet vpsbox input'|'-c -f -') return 0 ;;
+                'list tables') echo 'table inet vpsbox' ;;
+                '-nn list chain inet vpsbox input')
+                    case "$fault" in
+                        tcp) sed '/chain input {/a\        tcp dport 2222 accept' "$FIREWALL_CONFIG" ;;
+                        udp) sed 's/5353/5354/' "$FIREWALL_CONFIG" ;;
+                        read) return 1 ;;
+                    esac ;;
+                *) forbid "意外修改运行防火墙 $*" ;;
+            esac
+        }
+        for fault in tcp udp read unknown; do
+            if firewall_apply_added_ports tcp 9000 '' '' > "$TEST_TMP/add-error" 2>&1; then
+                fail "新增端口应拒绝 $fault"
+            fi
+            assert_file_contains "$TEST_TMP/add-error" '无法确认.*(运行状态|入站端口)'
+        done
+        assert_no_forbidden '轻量更新覆盖了已有运行规则'
+        assert_file_not_contains "$FIREWALL_CONFIG" '9000'
+        assert_file_not_contains "$FIREWALL_STATE_FILE" '9000'
     )
 }
 
@@ -1867,6 +2028,7 @@ test_lightweight_add_does_not_rescan_docker_or_ssh() {
         firewall_build_config_with_added_ports() { printf '%s\n' config > "$2"; }
         firewall_write_state_file() { printf '%s\n' state > "$1"; }
         firewall_check_config_file() { return 0; }
+        nft() { [ "$*" = '-nn list chain inet vpsbox input' ]; }
         firewall_config_direct_ports() { printf '%s\n' 6384; }
         firewall_config_keeps_tcp_ports() { return 0; }
         firewall_begin_additive_transaction() {
@@ -2614,6 +2776,8 @@ main() {
         test_live_config_match_rejects_critical_drift
         test_view_rules_reads_live_nft_instead_of_current_listeners
         test_view_rules_inactive_reports_no_live_ports_without_scanning
+        test_view_rules_distinguishes_missing_and_unknown_table
+        test_firewall_menu_distinguishes_scan_failure_from_empty
         test_view_rules_accepts_normalized_forward_priority_expression
         test_view_rules_rejects_unhooked_or_permissive_base_chains
         test_firewall_table_parsers_consume_large_trailing_input
@@ -2637,12 +2801,15 @@ main() {
         test_apply_without_rollback_watchdog_must_not_touch_firewall
         test_unchanged_firewall_skips_confirmation_and_mutation
         test_second_firewall_scan_can_become_noop_before_mutation
+        test_confirmation_rejects_changed_firewall_rules
         test_firewall_noop_requires_complete_managed_state
         test_firewall_disable_internal_verifies_service_and_live_table
         test_firewall_disable_requires_confirmed_service_state
         test_firewall_disable_preserves_files_until_absence_confirmed
         test_inactive_extra_ports_report_save_failure
         test_extra_port_remove_and_clear_commit_expected_state
+        test_firewall_preflight_never_modifies_kernel_table
+        test_lightweight_add_rejects_live_port_drift
         test_lightweight_add_does_not_rescan_docker_or_ssh
         test_additive_transaction_restores_only_config_state_and_live_rules
         test_additive_transaction_recovery_keeps_committed_files
