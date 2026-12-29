@@ -726,10 +726,7 @@ cleanup_vpsbox_runtime_host_transactions() {
     if declare -F cleanup_active_bounded_command >/dev/null 2>&1; then
         cleanup_active_bounded_command
     fi
-    if { [ -n "${ACTIVE_NTP_SNAPSHOT:-}" ] ||
-        [ "${ACTIVE_NTP_SERVICE_ROLLBACK:-0}" = "1" ] ||
-        [ "${ACTIVE_NTP_TRACKING_CANCEL:-0}" = "1" ]; } &&
-        declare -F rollback_active_ntp_operation >/dev/null 2>&1; then
+    if ntp_rollback_pending && declare -F rollback_active_ntp_operation >/dev/null 2>&1; then
         rollback_active_ntp_operation ||
             warn "NTP 操作被中断，首次恢复记录清理或原状态恢复未能完整完成。"
     fi
@@ -5006,12 +5003,26 @@ node_transaction_pending() {
     ! node_transaction_commit_state
 }
 
+require_no_pending_node_transaction() {
+    # 即时回滚失败可能已清空 ACTIVE_NODE_BACKUP，磁盘上的节点端口仍可能是临时值。
+    if node_transaction_pending; then
+        err "检测到尚未恢复的节点事务，已取消操作。请排除故障后重新运行 vpsbox 完成恢复。"
+        return 1
+    fi
+}
+
 require_no_pending_service_transaction() {
     if singbox_update_pending; then
         err "检测到尚未恢复的 sing-box 更新，已取消操作。请排除故障后重新运行 vpsbox 完成恢复。"
         return 1
-    elif node_transaction_pending; then
-        err "检测到尚未恢复的节点事务，已取消操作。请排除故障后重新运行 vpsbox 完成恢复。"
+    fi
+    require_no_pending_node_transaction
+}
+
+require_no_pending_service_or_port_transaction() {
+    require_no_pending_service_transaction || return 1
+    if ssh_transaction_pending || [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
+        err "存在未完成的 SSH 或防火墙端口切换，请先进入主机防火墙菜单恢复。"
         return 1
     fi
 }
@@ -5023,12 +5034,8 @@ begin_node_transaction() {
         full|static|cleanup:ss|cleanup:vless) ;;
         *) return 2 ;;
     esac
-    require_no_pending_service_transaction || return 1
     # 节点和 SSH 共用一个端口快照。即使只改出站，也不能接管上次切换的恢复材料。
-    if ssh_transaction_pending || [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
-        err "存在未完成的 SSH 或防火墙端口切换，请先进入主机防火墙菜单恢复。"
-        return 1
-    fi
+    require_no_pending_service_or_port_transaction || return 1
     prepare_node_transaction_store || return 1
     if [ -e "$NODE_TRANSACTION_DIR/committed" ] || [ -L "$NODE_TRANSACTION_DIR/committed" ]; then
         node_transaction_commit_state || return 1
@@ -8475,9 +8482,27 @@ recover_vpsbox_after_reexec_failure() {
     return "$status"
 }
 
+require_no_pending_system_rollback() {
+    if [ -n "${ACTIVE_DNS_OPERATION_NAME:-}" ] || ntp_rollback_pending; then
+        err "当前进程仍有未完成的 DNS 或 NTP 回滚，请先在系统优化的恢复菜单中处理，或退出让脚本重试恢复。"
+        return 1
+    fi
+}
+
 update_vpsbox() {
     local backup="${CMD_PATH}.previous" candidate status
 
+    # exec 不执行旧进程的 EXIT 清理，也不会把端口事务的快照路径交给新进程。
+    require_no_pending_service_or_port_transaction || return 1
+    require_no_pending_system_rollback || return 1
+    if [ -n "${ACTIVE_FIREWALL_ROLLBACK_DIR:-}${ACTIVE_FIREWALL_ADDITIVE_DIR:-}" ]; then
+        err "防火墙操作尚未结束，请先进入主机防火墙菜单恢复。"
+        return 1
+    fi
+    if [ -n "${ACTIVE_FAIL2BAN_TEST_IP:-}" ]; then
+        err "Fail2ban 测试地址尚未解封，请先退出让脚本重试清理。"
+        return 1
+    fi
     if prepare_vpsbox_update_candidate candidate; then
         :
     else
@@ -8618,7 +8643,7 @@ fail2ban_sshd_state() {
         print value
         exit
     }' "$FAIL2BAN_VPSBOX_SSHD_CONF" 2>/dev/null || true)"
-    effective_ports="$(ssh_effective_ports_csv || true)"
+    effective_ports="$(ssh_effective_ports_csv)" || effective_ports=""
     if [ -n "$effective_ports" ] &&
         [ "$configured_ports" = "$effective_ports" ] &&
         fail2ban_sshd_runtime_ports_match "$effective_ports"; then
@@ -9541,10 +9566,14 @@ cleanup_ntp_snapshot() {
     rm -rf -- "$snapshot_dir"
 }
 
+ntp_rollback_pending() {
+    [ -n "${ACTIVE_NTP_SNAPSHOT:-}" ] ||
+        [ "${ACTIVE_NTP_SERVICE_ROLLBACK:-0}" = "1" ] ||
+        [ "${ACTIVE_NTP_TRACKING_CANCEL:-0}" = "1" ]
+}
+
 arm_ntp_tracking_cleanup() {
-    [ -z "${ACTIVE_NTP_SNAPSHOT:-}" ] &&
-        [ "${ACTIVE_NTP_SERVICE_ROLLBACK:-0}" = "0" ] &&
-        [ "${ACTIVE_NTP_TRACKING_CANCEL:-0}" = "0" ] || return 1
+    ntp_rollback_pending && return 1
     ACTIVE_NTP_TRACKING_CANCEL=1
 }
 
@@ -9791,12 +9820,10 @@ enable_ntp_sync() {
     local timesyncd_active="inactive" timesyncd_enabled="disabled"
     local applied_before=0
 
-    { [ -z "${ACTIVE_NTP_SNAPSHOT:-}" ] &&
-        [ "${ACTIVE_NTP_SERVICE_ROLLBACK:-0}" = "0" ] &&
-        [ "${ACTIVE_NTP_TRACKING_CANCEL:-0}" = "0" ]; } || {
+    if ntp_rollback_pending; then
         err "当前进程仍有未完成的 NTP 回滚，已拒绝开始新的修改。"
         return 1
-    }
+    fi
     detect_os
     if ! is_systemd; then
         if [ "$OS" = "alpine" ]; then
@@ -10735,24 +10762,23 @@ sshd_effective_values() {
     }'
 }
 
-sshd_effective_value_list() {
-    local key="$1"
-    local values
-
-    values="$(sshd_effective_values "$key" | awk 'BEGIN { sep = "" } { printf "%s%s", sep, $0; sep = ", " } END { printf "\n" }')" || values=""
-    [ -n "$values" ] && printf '%s\n' "$values" || printf '%s\n' "未知"
-}
-
 ssh_effective_ports_csv() {
     local ports
 
-    ports="$(sshd_effective_values port | awk '/^[0-9]+$/ && $1 >= 1 && $1 <= 65535' | sort -n -u | paste -sd, -)"
+    # sshd -T 可能在输出部分端口后失败。条件调用下不能依赖 errexit 中断赋值。
+    ports="$(sshd_effective_values port | awk '
+        !/^[0-9]+$/ || $1 < 1 || $1 > 65535 { exit 1 }
+        { print $1 }
+    ' | sort -n -u | paste -sd, -)" || return 1
     [ -n "$ports" ] || return 1
     printf '%s\n' "$ports"
 }
 
 ssh_port_state() {
-    sshd_effective_value_list port
+    local ports
+
+    ports="$(ssh_effective_ports_csv)" || ports="未知"
+    printf '%s\n' "${ports//,/, }"
 }
 
 ssh_effective_ports_match_target() {
@@ -11044,15 +11070,25 @@ ssh_firewall_transition_finish() {
     firewall_complete_port_transition || return 1
 }
 
+firewall_ssh_ports_csv() {
+    local configured_ports listening_ports
+
+    if ! configured_ports="$(ssh_effective_ports_csv 2>/dev/null)" || [ -z "$configured_ports" ]; then
+        err "无法读取 SSH 当前实际生效端口，已拒绝更新防火墙。"
+        return 1
+    fi
+    if ! listening_ports="$(ssh_listening_ports_csv 2>/dev/null)" || [ -z "$listening_ports" ]; then
+        err "无法可靠读取 SSH 实际监听端口，已拒绝更新防火墙。"
+        return 1
+    fi
+    merge_port_csv "$configured_ports" "$listening_ports"
+}
+
 ssh_firewall_sync_current_safe_ports() {
-    local configured_ports listening_ports safe_ports
+    local safe_ports
 
     # 任一来源不可读时不能证明目标端口已停用，保留临时放行供下次恢复。
-    configured_ports="$(ssh_effective_ports_csv 2>/dev/null)" || return 1
-    listening_ports="$(ssh_listening_ports_csv 2>/dev/null)" || return 1
-    [ -n "$configured_ports" ] && [ -n "$listening_ports" ] || return 1
-    safe_ports="$(merge_port_csv "$configured_ports" "$listening_ports")" || return 1
-    [ -n "$safe_ports" ] || return 1
+    safe_ports="$(firewall_ssh_ports_csv 2>/dev/null)" || return 1
     if [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
         # 从切换前的规则补齐当前 SSH，不能把临时目标端口或新出现的公网监听固化。
         firewall_restore_port_transition "$safe_ports"
@@ -11078,6 +11114,7 @@ firewall_settle_pending_port_transition() {
         warn "检测到未完成的节点端口事务，正在先恢复节点与防火墙状态。"
         rollback_active_node_transaction || return 1
     fi
+    require_no_pending_node_transaction || return 1
     if ssh_transaction_pending; then
         warn "检测到未完成的 SSH 端口事务，正在重试恢复并核对端口。"
         ssh_firewall_transition_reconcile || {
@@ -11420,6 +11457,20 @@ mark_active_ssh_fail2ban_mutated() {
     ACTIVE_SSH_FAIL2BAN_MUTATED=1
 }
 
+fail2ban_prior_change_state() {
+    local state
+
+    state="$(change_restore_state_readonly FAIL2BAN_SSHD)" || {
+        err "无法读取 Fail2ban 恢复记录，已取消修改。"
+        return 1
+    }
+    if [ "$state" = pending ]; then
+        err "Fail2ban 有未完成的事务，请先在恢复菜单中处理。"
+        return 1
+    fi
+    printf '%s\n' "$state"
+}
+
 sync_fail2ban_sshd_port() {
     local backup=""
     local backend="auto"
@@ -11427,10 +11478,14 @@ sync_fail2ban_sshd_port() {
     local ports
     local service_action
     local tmp
-    local was_running=0
+    local was_running=0 prior_state=""
 
     if ! fail2ban_installed; then
         return 0
+    fi
+    # 独立安装已写入自己的 pending。只有 SSH 联动需要再次核对之前的记录。
+    if [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ]; then
+        prior_state="$(fail2ban_prior_change_state)" || return 1
     fi
     ensure_fail2ban_nftables_dependency || return 1
     if fail2ban_sshd_configuration_healthy; then
@@ -11439,11 +11494,7 @@ sync_fail2ban_sshd_port() {
     fi
     if [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ]; then
         # 同步成功后 SSH 防火墙仍可能失败，外层回滚需要区分新建和已有的基线。
-        ACTIVE_SSH_FAIL2BAN_TRACKING="$(change_restore_state_readonly FAIL2BAN_SSHD)" || return 1
-        if [ "$ACTIVE_SSH_FAIL2BAN_TRACKING" = pending ]; then
-            err "Fail2ban 有未完成的事务，请先在恢复菜单中处理。"
-            return 1
-        fi
+        ACTIVE_SSH_FAIL2BAN_TRACKING="$prior_state"
     fi
     [ "$(fail2ban_service_state)" = "运行中" ] && was_running=1
     manifest_set_once FAIL2BAN_ACTIVE "$([ "$was_running" -eq 1 ] && echo active || echo inactive)" || return 1
@@ -12005,6 +12056,7 @@ begin_ssh_runtime_transaction() {
     local original_ports="$1" has_port_change="${2:-0}" snapshot_dir=""
     local fail2ban_installed_before=0 fail2ban_running_before=0
 
+    require_no_pending_node_transaction || return 1
     if ssh_transaction_pending || [ -n "${ACTIVE_NODE_BACKUP:-}${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ]; then
         err "上一次 SSH、节点或端口事务尚未结束，请先进入主机防火墙菜单恢复。"
         return 1
@@ -12012,11 +12064,12 @@ begin_ssh_runtime_transaction() {
     case "$has_port_change" in 0|1) ;; *) return 1 ;; esac
     original_ports="$(normalize_port_csv "$original_ports")" || return 1
     [ -n "$original_ports" ] || return 1
-    create_ssh_restore_snapshot snapshot_dir || return 1
     if fail2ban_installed; then
+        fail2ban_prior_change_state >/dev/null || return 1
         fail2ban_installed_before=1
         [ "$(fail2ban_service_state)" = "运行中" ] && fail2ban_running_before=1
     fi
+    create_ssh_restore_snapshot snapshot_dir || return 1
     ACTIVE_SSH_ORIGINAL_PORTS="$original_ports"
     ACTIVE_SSH_TRANSACTION_HAS_PORT_CHANGE="$has_port_change"
     ACTIVE_SSH_FAIL2BAN_INSTALLED="$fail2ban_installed_before"
@@ -13162,14 +13215,8 @@ require_fail2ban_outside_ssh_transaction() {
 }
 
 install_fail2ban() {
-    local tracking_state
-
     require_fail2ban_outside_ssh_transaction || return 1
-    tracking_state="$(change_restore_state_readonly FAIL2BAN_SSHD)" || return 1
-    if [ "$tracking_state" = pending ]; then
-        err "Fail2ban 有未完成的事务，请先在恢复菜单中处理。"
-        return 1
-    fi
+    fail2ban_prior_change_state >/dev/null || return 1
     detect_os
     if fail2ban_sshd_configuration_healthy; then
         ensure_fail2ban_nftables_dependency || return 1
@@ -14599,18 +14646,9 @@ firewall_detect_public_listeners() {
 }
 
 firewall_detect_managed_ports() {
-    local ssh_configured_ports ssh_listening_ports protocol label
+    local protocol label
 
-    ssh_configured_ports="$(ssh_effective_ports_csv 2>/dev/null || true)"
-    [ -n "$ssh_configured_ports" ] || {
-        err "无法读取 SSH 当前实际生效端口，已拒绝启用防火墙。"
-        return 1
-    }
-    ssh_listening_ports="$(ssh_listening_ports_csv 2>/dev/null)" || {
-        err "无法可靠读取 SSH 实际监听端口，已拒绝更新防火墙。"
-        return 1
-    }
-    FW_SSH_PORTS="$(merge_port_csv "$ssh_configured_ports" "$ssh_listening_ports")" || return 1
+    FW_SSH_PORTS="$(firewall_ssh_ports_csv)" || return 1
 
     FW_NODE_TCP=""
     FW_NODE_UDP=""
@@ -17353,7 +17391,7 @@ firewall_menu() {
         if [ ! -f "$FIREWALL_CONFIG" ] || [ -z "$(firewall_config_default_tcp)" ]; then
             default_tcp_label+="（执行 [1] 后生效）"
         fi
-        ssh_ports="$(ssh_effective_ports_csv 2>/dev/null || echo "-")"
+        ssh_ports="$(firewall_ssh_ports_csv 2>/dev/null)" || ssh_ports="无法确认"
         node_tcp="-"
         node_udp="-"
         for protocol in vless ss; do
@@ -17389,7 +17427,9 @@ firewall_menu() {
             docker_udp_known="$(normalize_port_csv "$docker_udp" 2>/dev/null || true)"
             known_tcp="$(merge_port_csv "$FW_DEFAULT_TCP" "$ssh_known" "$node_tcp_known" "$docker_tcp_known" "$FW_EXTRA_TCP")"
             known_udp="$(merge_port_csv "$node_udp_known" "$docker_udp_known" "$FW_EXTRA_UDP")"
-            public_tcp="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")"
+            if [ -n "$ssh_known" ]; then
+                public_tcp="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")"
+            fi
             public_udp="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")"
             public_tcp="${public_tcp:--}"
             public_udp="${public_udp:--}"
@@ -17841,6 +17881,25 @@ self_check_network_tuning() {
     esac
 }
 
+check_pending_runtime_transactions() {
+    # 只读判断，不在检测中重试恢复。节点未恢复时，先处理节点再进入防火墙菜单。
+    if singbox_update_pending; then
+        check_warn "sing-box 更新" "更新待恢复，请排除故障后重新运行 vpsbox"
+    fi
+    if node_transaction_pending 2>/dev/null; then
+        check_warn "节点事务" "节点状态待恢复，请排除故障后重新运行 vpsbox"
+    elif ssh_transaction_pending || [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] ||
+        [ -n "${ACTIVE_FIREWALL_ROLLBACK_DIR:-}${ACTIVE_FIREWALL_ADDITIVE_DIR:-}" ]; then
+        check_warn "端口事务" "SSH 或防火墙操作未完成，请进入主机防火墙菜单恢复"
+    fi
+    if [ -n "${ACTIVE_DNS_OPERATION_NAME:-}" ] || ntp_rollback_pending; then
+        check_warn "系统回滚" "DNS 或 NTP 回滚未完成，退出时将重试"
+    fi
+    if [ -n "${ACTIVE_FAIL2BAN_TEST_IP:-}" ]; then
+        check_warn "Fail2ban 测试" "测试地址尚未解封，退出时将重试"
+    fi
+}
+
 check_pending_system_changes() {
     local item state pending=""
 
@@ -17889,6 +17948,7 @@ self_check_maintenance() {
         check_info "日志限制" "$state"
     fi
     check_measurement "日志占用" journal_disk_usage
+    check_pending_runtime_transactions
     check_pending_system_changes
 
     if [ "$(reboot_required_state)" = "需要" ]; then
@@ -18041,7 +18101,8 @@ uninstall_all() {
     local has_singbox=0
     local has_firewall=0
 
-    require_no_pending_service_transaction || return 1
+    require_no_pending_service_or_port_transaction || return 1
+    require_no_pending_system_rollback || return 1
     echo "此操作会卸载 vpsbox 管理命令。"
     echo "默认不会删除 sing-box，也不会删除节点配置。"
     echo "如有已记录的系统设置，卸载前可选择恢复。"

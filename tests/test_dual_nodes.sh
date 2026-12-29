@@ -2408,7 +2408,12 @@ test_pending_node_rollback_blocks_service_changes() {
         forbid_init
         ensure_node_runtime_commands() { forbid '节点未恢复时不得准备启动依赖'; }
         prepare_singbox_update_inputs() { forbid '节点未恢复时不得准备更新'; }
-        for action in start_service_action restart_service_action update_singbox uninstall_all; do
+        prepare_vpsbox_update_candidate() { forbid '节点未恢复时不得准备自更新'; }
+        create_ssh_restore_snapshot() { forbid '节点未恢复时不得开始 SSH 事务'; }
+        if begin_ssh_runtime_transaction 22 1 > "$output" 2>&1; then fail '节点未恢复时不得修改 SSH'; fi
+        assert_file_contains "$output" '尚未恢复的节点事务'
+        for action in start_service_action restart_service_action update_singbox update_vpsbox uninstall_all \
+            firewall_settle_pending_port_transition; do
             if "$action" </dev/null > "$output" 2>&1; then fail "节点未恢复时不得执行 $action"; fi
             assert_file_contains "$output" '尚未恢复的节点事务'
         done
@@ -2424,6 +2429,9 @@ test_pending_node_rollback_blocks_service_changes() {
         firewall_refresh_if_enabled() { :; }
         recover_pending_node_transaction > "$output" 2>&1
         assert_eq 20001 "$(configured_node_ports_csv)"
+        firewall_settle_pending_port_transition
+        prepare_vpsbox_update_candidate() { return 2; }
+        update_vpsbox
         uninstall_all </dev/null > "$output" 2>&1
         assert_file_contains "$output" '已取消卸载'
     )
@@ -2462,6 +2470,28 @@ test_pending_transaction_recovers_after_hard_interruption() {
         assert_file_contains "$URI_FILE" '^ss://'
         [ ! -e "$NODE_TRANSACTION_DIR" ] || fail "恢复完成后应清理 pending 事务"
     )
+}
+
+test_pending_port_recovery_blocks_update_and_uninstall() {
+    local action pending output="$TEST_TMP/port-recovery.out"
+    local SINGBOX_UPDATE_TRANSACTION_DIR="$TEST_TMP/port-recovery/update"
+    set_node_paths "$TEST_TMP/port-recovery"
+    forbid_init
+    prepare_vpsbox_update_candidate() { forbid '端口恢复前不得切换脚本'; }
+    for pending in ssh firewall; do
+        ACTIVE_SSH_TRANSACTION_DIR=''
+        ACTIVE_FIREWALL_TRANSITION_DIR=''
+        case "$pending" in
+            ssh) ACTIVE_SSH_TRANSACTION_DIR="$TEST_TMP/ssh-snapshot" ;;
+            firewall) ACTIVE_FIREWALL_TRANSITION_DIR="$TEST_TMP/firewall-snapshot" ;;
+        esac
+        for action in update_vpsbox uninstall_all; do
+            if "$action" </dev/null > "$output" 2>&1; then fail "$pending 恢复前不得执行 $action"; fi
+            assert_file_contains "$output" '主机防火墙菜单恢复'
+            assert_eq "$TEST_TMP/$pending-snapshot" "$ACTIVE_SSH_TRANSACTION_DIR$ACTIVE_FIREWALL_TRANSITION_DIR"
+        done
+    done
+    assert_no_forbidden
 }
 
 test_absent_backup_entry_removes_target_and_invalid_entry_is_rejected() {
@@ -3798,6 +3828,7 @@ main() {
         test_firewall_sync_failure_does_not_block_node_transaction_completion
         test_unrecovered_pending_transaction_blocks_new_operation
         test_pending_node_rollback_blocks_service_changes
+        test_pending_port_recovery_blocks_update_and_uninstall
         test_absent_backup_entry_removes_target_and_invalid_entry_is_rejected
         test_absent_node_directory_backup_removes_dangling_link
         test_pending_transaction_recovers_after_hard_interruption

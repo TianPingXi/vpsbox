@@ -649,6 +649,7 @@ test_firewall_menu_distinguishes_scan_failure_from_empty() {
         firewall_runtime_state() { echo 未启用; }
         firewall_persistence_state() { echo 未启用; }
         ssh_effective_ports_csv() { echo 22; }
+        ssh_listening_ports_csv() { echo 22; }
         load_protocol_state() { return 1; }
         clear() { :; }
         docker() { forbid '不应访问未经确认的 Docker 端点'; }
@@ -665,6 +666,46 @@ test_firewall_menu_distinguishes_scan_failure_from_empty() {
         assert_file_contains "$out" 'Docker TCP：daemon 不可用'
         assert_file_contains "$out" '其他公网 UDP：-$'
     )
+}
+
+test_firewall_ssh_sources_match_menu_and_reject_partial_results() {
+    local out="$TEST_TMP/ssh-sources.out" fault
+    FIREWALL_CONFIG="$TEST_TMP/no-firewall.nft"
+    firewall_load_menu_state() { :; }
+    firewall_runtime_state() { echo 未启用; }
+    firewall_persistence_state() { echo 未启用; }
+    require_valid_node_state_if_present() { :; }
+    protocol_visible_exists() { return 1; }
+    load_protocol_state() { return 1; }
+    clear() { :; }
+    firewall_detect_docker_ports() { return 2; }
+    firewall_detect_public_listeners() { FW_PUBLIC_TCP=22,23333,4567; FW_PUBLIC_UDP=''; }
+    sshd_effective_config() {
+        echo 'port 23333'
+        if [ "$fault" = invalid ]; then echo 'port 70000'; fi
+        [ "$fault" != config ]
+    }
+    ssh_listening_ports_csv() { echo 22; [ "$fault" != listeners ]; }
+    forbid_init
+    firewall_sync_target_ports() { forbid 'SSH 来源不完整不得收窄临时放行'; }
+    for fault in config invalid listeners; do
+        if firewall_detect_managed_ports 2>/dev/null; then fail "读取失败仍采信 SSH 端口：$fault"; fi
+        if ssh_firewall_sync_current_safe_ports; then fail "读取失败仍允许对账：$fault"; fi
+        if [ "$fault" != listeners ]; then
+            assert_eq 未知 "$(ssh_port_state)"
+            if port_is_effective_ssh_port 22; then fail '不完整配置不得判定端口归属'; else assert_eq 2 "$?"; fi
+        fi
+        firewall_menu <<< 0 > "$out"
+        assert_file_contains "$out" 'SSH TCP：无法确认'
+        assert_file_contains "$out" '其他公网 TCP：无法确认'
+    done
+    assert_no_forbidden
+    fault=none
+    firewall_detect_managed_ports
+    assert_eq 22,23333 "$FW_SSH_PORTS"
+    firewall_menu <<< 0 > "$out"
+    assert_file_contains "$out" "SSH TCP：$FW_SSH_PORTS$"
+    assert_file_contains "$out" '其他公网 TCP：4567$'
 }
 
 test_view_rules_accepts_normalized_forward_priority_expression() {
@@ -2778,6 +2819,7 @@ main() {
         test_view_rules_inactive_reports_no_live_ports_without_scanning
         test_view_rules_distinguishes_missing_and_unknown_table
         test_firewall_menu_distinguishes_scan_failure_from_empty
+        test_firewall_ssh_sources_match_menu_and_reject_partial_results
         test_view_rules_accepts_normalized_forward_priority_expression
         test_view_rules_rejects_unhooked_or_permissive_base_chains
         test_firewall_table_parsers_consume_large_trailing_input

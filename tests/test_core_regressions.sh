@@ -2148,6 +2148,35 @@ test_self_check_reports_unfinished_changes_without_writing() {
     assert_eq broken "$(tail -n 1 "$CHANGE_MANIFEST")"
 }
 
+test_self_check_reports_pending_transactions_without_recovery() {
+    local out="$TEST_TMP/pending-check.out"
+    require_root_permission_semantics || return "$?"
+    setup_self_check_tuning pending-check
+    NODE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/node-transaction"
+    SINGBOX_UPDATE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/singbox-update"
+    mkdir -m 700 "$NODE_TRANSACTION_DIR" "$SINGBOX_UPDATE_TRANSACTION_DIR"
+    : > "$NODE_TRANSACTION_DIR/pending"
+    forbid_init
+    recover_pending_node_transaction() { forbid '一键检测不得恢复节点'; }
+    recover_pending_singbox_update() { forbid '一键检测不得恢复更新'; }
+    firewall_settle_pending_port_transition() { forbid '一键检测不得恢复端口'; }
+    self_check_maintenance > "$out"
+    assert_file_contains "$out" 'WARN.*节点事务.*重新运行'
+    : > "$NODE_TRANSACTION_DIR/committed"
+    chmod 600 "$NODE_TRANSACTION_DIR/committed"
+    : > "$SINGBOX_UPDATE_TRANSACTION_DIR/pending"
+    self_check_maintenance > "$out"
+    assert_file_not_contains "$out" '节点事务'
+    assert_file_contains "$out" 'WARN.*sing-box 更新.*重新运行'
+    [ -f "$NODE_TRANSACTION_DIR/pending" ]
+    [ -f "$SINGBOX_UPDATE_TRANSACTION_DIR/pending" ]
+    ACTIVE_SSH_TRANSACTION_DIR="$TEST_TMP/ssh-recovery"
+    self_check_maintenance > "$out"
+    assert_file_contains "$out" 'WARN.*端口事务.*主机防火墙菜单恢复'
+    assert_eq "$TEST_TMP/ssh-recovery" "$ACTIVE_SSH_TRANSACTION_DIR"
+    assert_no_forbidden
+}
+
 test_self_check_column_width_in_c_locale() {
     local LC_ALL=C
     assert_eq 8 "$(display_width '日志限制')"
@@ -4314,6 +4343,7 @@ main() {
         test_self_check_partial_sshd_config_does_not_pass
         test_self_check_timesyncd_fallback_distinguishes_sync_state
         test_self_check_reports_unfinished_changes_without_writing
+        test_self_check_reports_pending_transactions_without_recovery
         test_self_check_column_width_in_c_locale
         test_self_check_classifies_and_summarizes_results
         test_main_menu_update_notice_spacing_and_entries

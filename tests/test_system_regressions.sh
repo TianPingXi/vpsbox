@@ -2104,13 +2104,27 @@ test_pending_ssh_blocks_independent_fail2ban_operations() {
 }
 
 test_pending_fail2ban_cannot_report_healthy() {
+    local output="$TEST_TMP/pending-fail2ban.out"
     reset_change_store fail2ban-pending
+    NODE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/node-transaction"
     begin_change_transaction FAIL2BAN_SSHD
+    forbid_init
     detect_os() { :; }
+    fail2ban_installed() { return 0; }
+    fail2ban_service_state() { echo 运行中; }
     fail2ban_sshd_configuration_healthy() { return 0; }
-    ensure_fail2ban_nftables_dependency() { :; }
+    ensure_fail2ban_nftables_dependency() { forbid "未完成事务不得进入依赖安装"; }
+    create_ssh_restore_snapshot() { forbid "Fail2ban 未恢复不得创建 SSH 快照"; }
     if install_fail2ban >/dev/null 2>&1; then fail "不能跳过尚未完成且缺少备份的安装事务"; fi
+    if apply_ssh_port_target_transaction 22 > "$output" 2>&1; then fail "不得修改 SSH 端口"; fi
+    assert_file_contains "$output" 'Fail2ban 有未完成的事务'
+    assert_eq '' "$ACTIVE_SSH_TRANSACTION_DIR"
+    ACTIVE_SSH_TRANSACTION_DIR="$TEST_TMP/snapshot"
+    if sync_fail2ban_sshd_port > "$output" 2>&1; then fail "SSH 联动不得把未完成事务视为健康"; fi
+    assert_file_contains "$output" 'Fail2ban 有未完成的事务'
+    assert_eq '' "$ACTIVE_SSH_FAIL2BAN_TRACKING"
     assert_eq pending "$(change_restore_state FAIL2BAN_SSHD)"
+    assert_no_forbidden
 }
 
 test_ssh_port_transaction_stage_order_and_rollback() {
@@ -2782,6 +2796,47 @@ test_pending_resolved_unsafe_directory_never_starts_service() {
         fi
         assert_no_forbidden "危险 resolved 目录仍触发了服务或写入副作用"
     )
+}
+
+test_script_replacement_preserves_pending_cleanup() {
+    local item output="$TEST_TMP/pending-cleanup.out"
+    reset_change_store pending-cleanup
+    NODE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/node-transaction"
+    SINGBOX_UPDATE_TRANSACTION_DIR="$VPSBOX_STATE_DIR/singbox-update"
+    forbid_init
+    prepare_vpsbox_update_candidate() { forbid "仍需退出清理时不得准备自更新"; }
+    for item in dns ntp ntp-service ntp-tracking firewall additive fail2ban; do
+        (
+            case "$item" in
+                dns) ACTIVE_DNS_OPERATION_NAME=DNS_RESOLV ;;
+                ntp) ACTIVE_NTP_SNAPSHOT="$TEST_TMP/chrony" ;;
+                ntp-service) arm_ntp_service_runtime_rollback chrony disabled inactive present enabled active ;;
+                ntp-tracking) arm_ntp_tracking_cleanup ;;
+                firewall) ACTIVE_FIREWALL_ROLLBACK_DIR="$TEST_TMP/rollback" ;;
+                additive) ACTIVE_FIREWALL_ADDITIVE_DIR="$TEST_TMP/additive" ;;
+                fail2ban) ACTIVE_FAIL2BAN_TEST_IP=192.0.2.1 ;;
+            esac
+            if update_vpsbox > "$output" 2>&1; then fail "$item 待清理时不得自更新"; fi
+            case "$item" in
+                dns|ntp*)
+                    assert_file_contains "$output" 'DNS 或 NTP 回滚'
+                    if uninstall_all </dev/null > "$output" 2>&1; then fail "$item 待回滚时不得卸载"; fi
+                    assert_file_contains "$output" 'DNS 或 NTP 回滚' ;;
+                firewall|additive)
+                    assert_file_contains "$output" '主机防火墙菜单恢复'
+                    [ -n "$ACTIVE_FIREWALL_ROLLBACK_DIR$ACTIVE_FIREWALL_ADDITIVE_DIR" ] ;;
+                fail2ban)
+                    assert_file_contains "$output" '测试地址尚未解封'
+                    assert_eq 192.0.2.1 "$ACTIVE_FAIL2BAN_TEST_IP" ;;
+            esac
+        )
+    done
+    assert_no_forbidden
+    printf '%s\n' APPLIED_DNS_RESOLV=1 > "$CHANGE_MANIFEST"
+    prepare_vpsbox_update_candidate() { echo ready; return 2; }
+    assert_eq ready "$(update_vpsbox)"
+    [ ! -e "$NODE_TRANSACTION_DIR" ]
+    [ ! -e "$SINGBOX_UPDATE_TRANSACTION_DIR" ]
 }
 
 test_runtime_cleanup_dispatches_active_dns_rollback() {
@@ -4443,6 +4498,7 @@ main() {
         test_pending_resolved_loads_config_before_commit_and_preserves_failures
         test_pending_dns_different_target_is_rejected_without_side_effects
         test_pending_resolved_unsafe_directory_never_starts_service
+        test_script_replacement_preserves_pending_cleanup
         test_runtime_cleanup_dispatches_active_dns_rollback
         test_systemd_resolved_restart_and_verification_failures_rollback
         test_systemd_resolved_rollback_failure_is_reported
