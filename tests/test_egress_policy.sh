@@ -109,6 +109,19 @@ test_egress_default_and_preset_inherited_by_creation() {
     )
 }
 
+test_egress_rejects_active_custom_service() {
+    (
+        egress_case custom-service
+        egress_add_ss
+        policy_active=1
+        service_is_running() { return 1; }
+        if apply_egress_policy on >"$CONFIG_DIR/output" 2>&1; then fail '不得重启自定义服务'; fi
+        assert_file_contains "$CONFIG_DIR/output" '未运行受管节点'
+        assert_eq 0 "$policy_restarts"
+        [ ! -e "$NODE_TRANSACTION_DIR" ] && [ ! -e "$CONFIG_DIR/vpsbox-egress.json" ]
+    )
+}
+
 test_egress_toggle_preserves_credentials_and_service_states() {
     local running
     for running in 0 1; do
@@ -1007,6 +1020,7 @@ main() {
     run_registered_test_suite "${BASH_SOURCE[0]}" 'egress policy tests' \
         test_egress_default_and_preset_inherited_by_creation \
         test_egress_toggle_preserves_credentials_and_service_states \
+        test_egress_rejects_active_custom_service \
         test_egress_rejects_old_kernel_custom_routes_and_bad_download \
         test_egress_failed_reload_rolls_back_policy_and_rules \
         test_egress_missing_rules_can_be_disabled_offline \

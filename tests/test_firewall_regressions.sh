@@ -368,6 +368,7 @@ test_default_tcp_migration_and_port_transitions() {
         firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
         firewall_install_managed_file() { cp "$1" "$2"; }
         firewall_apply_config_file() { cmp -s "$1" "$dir/before.nft"; }
+        nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$FIREWALL_CONFIG"; }
         ssh_effective_ports_csv() { printf '23333\n'; }
         ssh_listening_ports_csv() { printf '23333\n'; }
 
@@ -2335,6 +2336,7 @@ setup_ssh_firewall_transition() {
     FW_ALLOWED_TCP="${2:-22,8081}"
     FW_ALLOWED_UDP=9012
     firewall_write_config "$FIREWALL_CONFIG"
+    nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$FIREWALL_CONFIG"; }
     prepare_runtime_dir() { :; }
     ssh_effective_ports_csv() { echo 22; }
     ssh_listening_ports_csv() { echo "$listening"; }
@@ -2376,6 +2378,7 @@ test_ssh_transition_snapshots_recovered_firewall() {
         firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
         firewall_install_managed_file() { cp "$1" "$2"; }
         firewall_apply_config_file() { cp "$1" "$RUNTIME_DIR/live"; }
+        nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$RUNTIME_DIR/committed"; }
         ssh_firewall_transition_begin 49222
         assert_eq '22,8081,49222' "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
         ssh_firewall_transition_abort
@@ -2386,7 +2389,7 @@ test_ssh_transition_snapshots_recovered_firewall() {
 
 test_rejected_transition_does_not_apply_firewall() {
     local fault
-    for fault in inactive missing_state recovery shape check; do
+    for fault in inactive missing_state recovery shape check query tcp_drift udp_drift; do
         (
             RUNTIME_DIR="$TEST_TMP/blocked-$fault"
             FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
@@ -2408,7 +2411,20 @@ test_rejected_transition_does_not_apply_firewall() {
             firewall_detect_managed_ports() { FW_SSH_PORTS=22; FW_NODE_TCP=''; FW_NODE_UDP=''; }
             firewall_install_managed_file() { echo install >> "$RUNTIME_DIR/writes"; }
             firewall_apply_config_file() { echo apply >> "$RUNTIME_DIR/writes"; }
-            nft() { [ "$1" = -c ] || echo apply >> "$RUNTIME_DIR/writes"; return 1; }
+            nft() {
+                if [ "$*" = '-nn list chain inet vpsbox input' ]; then
+                    case "$fault" in
+                        query) return 1 ;;
+                        tcp_drift) FW_ALLOWED_TCP=8888 firewall_write_config "$RUNTIME_DIR/live" ;;
+                        udp_drift) FW_ALLOWED_UDP=9012 firewall_write_config "$RUNTIME_DIR/live" ;;
+                        *) cat "$FIREWALL_CONFIG"; return ;;
+                    esac
+                    cat "$RUNTIME_DIR/live"
+                else
+                    [ "$fault:$1" = check:-c ] || echo apply >> "$RUNTIME_DIR/writes"
+                    return 1
+                fi
+            }
             if ssh_firewall_transition_begin 49222 2>/dev/null; then fail "$fault 应取消切换"; fi
             [ ! -e "$RUNTIME_DIR/writes" ] || fail "$fault 预检失败时不应写入或重载防火墙"
             cmp -s "$RUNTIME_DIR/before" "$FIREWALL_CONFIG" || fail '拒绝切换后磁盘配置发生变化'
@@ -2486,7 +2502,9 @@ test_port_transition_interrupt_only_rolls_back_published_rules() {
                 }
                 firewall_apply_config_file() { echo restore >> "$dir/events"; }
                 nft() {
-                    if [ "$1" = -c ] && [ "$stage" = check ] && [ ! -e "$dir/sent" ]; then
+                    if [ "$*" = '-nn list chain inet vpsbox input' ]; then
+                        cat "$FIREWALL_CONFIG"
+                    elif [ "$1" = -c ] && [ "$stage" = check ] && [ ! -e "$dir/sent" ]; then
                         : > "$dir/sent"
                         kill -INT "$BASHPID"
                     elif [ "$1" = -f ]; then
@@ -2758,6 +2776,7 @@ test_internal_port_transition_preserves_unrelated_public_ports() {
         firewall_detect_public_listeners() { forbid "内部端口切换不得重新扫描公网监听"; }
         firewall_sync_active_config() { forbid "内部端口切换不得走完整防火墙对账"; }
 
+        nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$FIREWALL_CONFIG"; }
         firewall_prepare_port_transition 43333 "" 31423 ""
         direct_tcp="$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)"
         assert_eq '80,443,23333,31423,43333' "$direct_tcp" \

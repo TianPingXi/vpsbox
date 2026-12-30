@@ -487,6 +487,44 @@ test_existing_ssh_port_rewrite_uses_default_no_confirmation() {
     done
 }
 
+test_debian_held_packages_and_failed_queries() {
+    (
+        # shellcheck disable=SC2034 # 被测包管理函数读取。
+        OS=debian
+        local db="$TEST_TMP/dpkg" package status
+        mkdir "$db"
+        for package in sing-box chrony systemd-timesyncd; do
+            printf 'Package: %s\nStatus: hold ok installed\nArchitecture: amd64\nMaintainer: Fixture <test@example.invalid>\nVersion: 1.0\nDescription: fixture\n\n' "$package" >> "$db/status"
+        done
+        dpkg-query() {
+            if command -v dpkg-query >/dev/null; then
+                command dpkg-query --admindir="$db" "$@"
+            elif [[ "$*" == *'db:Status-Status'* ]]; then
+                printf installed
+            else
+                printf 'hold ok installed'
+            fi
+        }
+        singbox_package_installed || fail '锁定版本的 sing-box 仍然已安装'
+        ntp_package_installed chrony || fail '锁定的 chrony 不应被记录为 absent'
+        ntp_package_installed systemd-timesyncd || fail '锁定的 timesyncd 不应被记录为 absent'
+        dpkg-query() { return 1; }
+        status=0
+        singbox_package_installed || status=$?
+        assert_eq 1 "$status" '没有匹配软件包'
+        dpkg-query() { return 2; }
+        status=0
+        singbox_package_installed || status=$?
+        assert_eq 2 "$status" '包数据库故障不能当作未安装'
+        rm() { fail '查询失败不应删除文件'; }
+        service_stop() { fail '查询失败不应停服'; }
+        apt_get_bounded() { fail '查询失败不应变更软件包'; }
+        if uninstall_singbox_and_nodes > "$db/out" 2>&1; then fail '包状态未知时不得继续卸载'; fi
+        assert_file_contains "$db/out" '无法确认 sing-box 软件包状态'
+        if restore_ntp_packages_to_state absent absent 2>"$db/restore"; then fail '包状态未知时不得报告恢复成功'; fi
+    )
+}
+
 test_ntp_package_rollback_restores_timesyncd() {
     local log="$TEST_TMP/ntp-packages.log"
     local chrony_installed=1 timesyncd_installed=0
@@ -4434,6 +4472,7 @@ main() {
         test_debian_upgrade_failure_skips_autoremove
         test_alpine_update_uses_bounded_steps
         test_ntp_package_rollback_restores_timesyncd
+        test_debian_held_packages_and_failed_queries
         test_chrony_source_layout_detection
         test_chrony_vpsbox_marker_validation
         test_chrony_sourcedir_inside_managed_block_is_not_external

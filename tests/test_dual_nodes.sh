@@ -117,6 +117,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 服务接管检查不得读取 WSL 宿主的活动服务或本地 unit。需要运行态的用例单独覆盖。
+mock_singbox_update_service_files "$TEST_TMP/default-units"
+service_manager_is_active() { return 1; }
+
 set_node_paths() {
     CONFIG_DIR="$1"
     URI_FILE="$CONFIG_DIR/vpsbox-uri.txt"
@@ -528,7 +532,7 @@ setup_vless_ipv6_creation_case() {
     service_is_enabled() { return 1; }
     service_disable() { return 0; }
     service_stop() { ipv6_test_active=0; }
-    singbox_config_pids() { return 0; }
+    singbox_config_pids() { if [ "$ipv6_test_active" = 1 ]; then echo 4321; fi; }
     stop_singbox_config_processes() { return 0; }
     install_singbox_if_missing() { return 0; }
     ipv6_listen_available() { return 0; }
@@ -557,11 +561,11 @@ setup_vless_ipv6_creation_case() {
     restart_singbox_cleanly() { ipv6_test_active=1; }
     ss() {
         case "$*" in
-            '-H -6 -ltn')
-                if [ "$ipv6_test_ready" = 1 ]; then printf 'LISTEN 0 4096 [::]:20002 [::]:*\n'; fi ;;
-            '-H -ltn') printf 'LISTEN 0 4096 0.0.0.0:20002 0.0.0.0:*\nLISTEN 0 4096 0.0.0.0:20001 0.0.0.0:*\n' ;;
-            '-H -lun')
-                if [ "$ipv6_test_udp" = 1 ]; then printf 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:*\n'; fi ;;
+            '-H -6 -ltnp')
+                if [ "$ipv6_test_ready" = 1 ]; then printf 'LISTEN 0 4096 [::]:20002 [::]:* users:(("sing-box",pid=4321,fd=3))\n'; fi ;;
+            '-H -ltnp') printf 'LISTEN 0 4096 0.0.0.0:20002 0.0.0.0:* users:(("sing-box",pid=4321,fd=3))\nLISTEN 0 4096 0.0.0.0:20001 0.0.0.0:* users:(("sing-box",pid=4321,fd=3))\n' ;;
+            '-H -lunp')
+                if [ "$ipv6_test_udp" = 1 ]; then printf 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:* users:(("sing-box",pid=4321,fd=3))\n'; fi ;;
             *) return 2 ;;
         esac
     }
@@ -640,13 +644,13 @@ test_ss_ipv6_rebuild_requires_ipv6_tcp_and_udp() {
         firewall_prepare_port_transition() { assert_eq '20002:20002' "$1:$2"; }
         ss() {
             case "$*" in
-                '-H -6 -ltn') printf 'LISTEN 0 4096 [::]:20002 [::]:*\n' ;;
-                '-H -6 -lun')
+                '-H -6 -ltnp') printf 'LISTEN 0 4096 [::]:20002 [::]:* users:(("sing-box",pid=4321,fd=3))\n' ;;
+                '-H -6 -lunp')
                     case "$udp" in
-                        ready) printf 'UNCONN 0 0 [::]:20002 [::]:*\n' ;;
+                        ready) printf 'UNCONN 0 0 [::]:20002 [::]:* users:(("sing-box",pid=4321,fd=3))\n' ;;
                         error) return 1 ;;
                     esac ;;
-                '-H -ltn'|'-H -lun') printf 'UNCONN 0 0 0.0.0.0:20002 0.0.0.0:*\n' ;;
+                '-H -ltnp'|'-H -lunp') printf 'UNCONN 0 0 0.0.0.0:20002 0.0.0.0:* users:(("sing-box",pid=4321,fd=3))\n' ;;
                 *) return 2 ;;
             esac
         }
@@ -657,7 +661,7 @@ test_ss_ipv6_rebuild_requires_ipv6_tcp_and_udp() {
         assert_eq "$before" "$(sha256sum "$SS_CONFIG_PATH" "$SS_STATE_FILE")"
         assert_eq 0 "$ipv6_test_active"
         udp=error
-        port_listener_ready 20002 both ipv6 || status=$?
+        ipv6_test_active=1 port_listener_ready 20002 both ipv6 || status=$?
         assert_eq 2 "$status"
         udp=ready
         create_or_rebuild_node <<< $'y\n2001:db8::10\n' > "$CONFIG_DIR/ready.out" 2>&1
@@ -678,7 +682,8 @@ test_ipv6_tcp_listener_collection_failure_is_not_success() {
         local status=0
         port_listener_ready 20002 tcp ipv6 || status=$?
         assert_eq 2 "$status"
-        ss() { printf 'LISTEN 0 4096 [::]:20003 [::]:*\n'; }
+        singbox_config_pids() { echo 4321; }
+        ss() { printf 'LISTEN 0 4096 [::]:20003 [::]:* users:(("sing-box",pid=4321,fd=3))\n'; }
         if port_listener_ready 20002 tcp ipv6; then fail '其他 IPv6 端口不得误报'; fi
     )
 }
@@ -1264,6 +1269,49 @@ test_delete_residual_node_without_singbox_keeps_sibling_static() {
         assert_file_not_contains "$event_log" '^(unexpected:|rollback$)'
         assert_file_contains "$output" '其他节点配置已保留，但 sing-box 未安装，当前不会运行'
     )
+}
+
+test_residual_node_deletion_preserves_reused_firewall_ports() {
+    local scenario tcp udp
+    for scenario in tcp udp unavailable free; do
+        (
+            set_node_paths "$TEST_TMP/residual-$scenario"
+            mkdir -p "$NODE_CONFIG_DIR"
+            write_ss_config_fixture "$SS_CONFIG_PATH"
+            write_ss_state_fixture "$SS_STATE_FILE"
+            RUNTIME_DIR="$CONFIG_DIR/run"
+            mkdir "$RUNTIME_DIR"
+            FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
+            FW_ALLOWED_TCP=22,20001 FW_ALLOWED_UDP=20001
+            firewall_write_config "$FIREWALL_CONFIG"
+            command() { [ "$*" != '-v sing-box' ] && builtin command "$@"; }
+            service_manager_is_active() { return 1; }
+            service_is_enabled() { return 1; }
+            singbox_config_pids() { :; }
+            is_systemd() { return 1; }
+            prepare_runtime_dir() { :; }
+            firewall_active_config_ready_for_sync() { :; }
+            firewall_load_state() { FW_EXTRA_TCP=''; FW_EXTRA_UDP=''; }
+            firewall_replace_active_config() { cp "$1" "$FIREWALL_CONFIG"; }
+            nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$FIREWALL_CONFIG"; }
+            ssh_effective_ports_csv() { echo 22; }
+            ssh_listening_ports_csv() { echo 22; }
+            ss() {
+                case "$scenario:$*" in
+                    unavailable:*) return 1 ;;
+                    'tcp:-H -ltn') echo 'LISTEN 0 128 0.0.0.0:20001 0.0.0.0:*' ;;
+                    'udp:-H -lun') echo 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:*' ;;
+                esac
+            }
+            delete_node_protocol ss <<< y > "$RUNTIME_DIR/out" 2>&1
+            [ ! -e "$SS_CONFIG_PATH" ] || fail '静态删除应移除节点配置'
+            tcp=22 udp=''
+            case "$scenario" in tcp|unavailable) tcp=22,20001 ;; esac
+            case "$scenario" in udp|unavailable) udp=20001 ;; esac
+            assert_eq "$tcp" "$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)" "$scenario TCP"
+            assert_eq "$udp" "$(firewall_config_direct_ports "$FIREWALL_CONFIG" udp)" "$scenario UDP"
+        )
+    done
 }
 
 test_delete_last_residual_node_without_singbox_skips_missing_service() {
@@ -2758,6 +2806,7 @@ setup_node_commit_case() {
 
 setup_node_firewall_case() {
     setup_node_commit_case "$1"
+    nft() { [ "$*" = '-nn list chain inet vpsbox input' ] && cat "$FIREWALL_CONFIG"; }
     RUNTIME_DIR="$TEST_TMP/$1/run"
     FIREWALL_CONFIG="$RUNTIME_DIR/firewall.nft"
     FIREWALL_ROLLBACK_DIR="$RUNTIME_DIR/rollbacks"
@@ -3799,6 +3848,7 @@ main() {
         test_delete_last_protocol_disables_service
         test_delete_residual_node_without_singbox_keeps_sibling_static
         test_delete_last_residual_node_without_singbox_skips_missing_service
+        test_residual_node_deletion_preserves_reused_firewall_ports
         test_delete_damaged_protocol_keeps_valid_sibling_running
         test_delete_partial_damaged_protocol_does_not_guess_firewall_port
         test_running_service_with_invalid_disk_config_blocks_damaged_cleanup

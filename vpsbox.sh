@@ -2432,14 +2432,28 @@ singbox_installed() {
     command -v sing-box >/dev/null 2>&1
 }
 
+debian_package_installed() {
+    local state
+    # hold 是选择状态。只看实际安装状态，数据库错误或半安装不能视为未安装。
+    if state="$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)"; then
+        case "$state" in
+            installed) return 0 ;;
+            not-installed|config-files) return 1 ;;
+            *) return 2 ;;
+        esac
+    else
+        [ "$?" -eq 1 ] && return 1
+        return 2
+    fi
+}
+
 singbox_package_installed() {
     case "$OS" in
         alpine)
             command -v apk >/dev/null 2>&1 && apk info -e sing-box >/dev/null 2>&1
             ;;
         debian)
-            command -v dpkg-query >/dev/null 2>&1 &&
-                [ "$(dpkg-query -W -f='${Status}' sing-box 2>/dev/null || true)" = "install ok installed" ]
+            debian_package_installed sing-box
             ;;
         redhat)
             command -v rpm >/dev/null 2>&1 && rpm -q sing-box >/dev/null 2>&1
@@ -2449,7 +2463,8 @@ singbox_package_installed() {
 }
 
 singbox_artifacts_present() {
-    singbox_installed || singbox_package_installed ||
+    # 包状态未知也要保留卸载入口，最终复核时不能误报已清理。
+    singbox_installed || singbox_package_installed || [ "$?" -eq 2 ] ||
         [ -e "$CONFIG_DIR" ] ||
         [ -e /etc/systemd/system/sing-box.service ] ||
         [ -e /usr/lib/systemd/system/sing-box.service ] ||
@@ -4443,8 +4458,15 @@ apply_egress_policy() {
             info "回国流量限制已经是目标状态，无需更改。"; return 0
         fi
     fi
-    if node_exists && ! service_manager_is_active && [ -n "$(singbox_config_pids)" ]; then
-        err "服务管理器与 sing-box 进程状态不一致，请先处理残留进程。"; return 1
+    if node_exists; then
+        if service_manager_is_active; then
+            service_is_running || {
+                err "当前 sing-box 服务未运行受管节点，已取消出站策略修改。"
+                return 1
+            }
+        elif [ -n "$(singbox_config_pids)" ]; then
+            err "服务管理器与 sing-box 进程状态不一致，请先处理残留进程。"; return 1
+        fi
     fi
     if node_exists && { [ "$action" = on ] || [[ "$action" == ip:* ]]; }; then spec=full; else spec=static; fi
     begin_node_transaction "$spec" || return 1
@@ -5635,31 +5657,38 @@ port_conflicts_with_existing_node() {
 }
 
 port_listener_ready() {
-    local port="$1" protocols="${2:-both}" family="${3:-any}" output flags
-
-    if [ "$family" = ipv6 ]; then
-        case "$protocols" in
-            tcp) flags=-ltn ;;
-            udp) flags=-lun ;;
-            both)
-                port_listener_ready "$port" tcp ipv6 && port_listener_ready "$port" udp ipv6
-                return ;;
-            *) return 2 ;;
-        esac
-        command -v ss >/dev/null 2>&1 || return 2
-        output="$(ss -H -6 "$flags" 2>/dev/null)" || return 2
-        printf '%s\n' "$output" |
-            awk -v port="$port" '$4 ~ (":" port "$") { found=1 } END { exit !found }'
-        return
-    fi
-    [ "$family" = any ] || return 2
-
-    case "$protocols" in
-        tcp) port_in_use_tcp "$port" ;;
-        udp) port_in_use_udp "$port" ;;
-        both) port_in_use_tcp "$port" && port_in_use_udp "$port" ;;
+    local port="$1" protocols="${2:-both}" family="${3:-any}" output flags pids=""
+    local -a options=(-H) queries
+    case "$family" in
+        ipv6) options+=(-6) ;;
+        any) ;;
         *) return 2 ;;
     esac
+    case "$protocols" in
+        tcp) queries=(-ltnp) ;;
+        udp) queries=(-lunp) ;;
+        both) queries=(-ltnp -lunp) ;;
+        *) return 2 ;;
+    esac
+
+    # 端口占用检查接受任意进程。节点验收还要求相同监听行上的 PID 属于受管配置。
+    for flags in "${queries[@]}"; do
+        output="$(ss "${options[@]}" "$flags" 2>/dev/null)" || return 2
+        if [ -z "$pids" ]; then
+            pids="$(singbox_config_pids)" || return 2
+            [ -n "$pids" ] || return 1
+        fi
+        awk -v port="$port" -v pids="$pids" '
+            BEGIN { n=split(pids, ids, /[[:space:]]+/) }
+            $4 ~ (":" port "$") {
+                if ($0 !~ /,pid=[0-9]+,/) unknown=1
+                for (i=1; i<=n; i++) {
+                    if (index($0, ",pid=" ids[i] ",")) { found=1; exit }
+                }
+            }
+            END { exit (found ? 0 : (unknown ? 2 : 1)) }
+        ' <<< "$output" || return "$?"
+    done
 }
 
 wait_for_port_listener() {
@@ -6442,6 +6471,22 @@ singbox_service_definition_is_current() {
     fi
 }
 
+confirm_singbox_service_change() {
+    local unit answer
+    # 磁盘上有受管节点不代表当前服务使用它们。停服时也要保护本地覆盖的 unit。
+    if ! service_manager_is_active || service_is_running; then
+        [ "$(singbox_update_service_manager)" = systemd ] || return 0
+        unit="$(singbox_update_service_path systemd-local)" || return 1
+        [ -f "$unit" ] || return 0
+        singbox_service_definition_is_current 2>/dev/null && return 0
+    fi
+    warn "检测到自定义或旧版 sing-box 服务。本次操作可能停用原服务，或用 vpsbox 模板覆盖本地服务定义并切换配置目录。"
+    if ! read -r -p "确认由 vpsbox 管理该服务？请输入 YES：" answer || [ "$answer" != YES ]; then
+        info "未确认接管，已取消操作。"
+        return 1
+    fi
+}
+
 setup_service() {
     local bin
     bin="$(command -v sing-box 2>/dev/null)" || {
@@ -6598,6 +6643,7 @@ prompt_reality_server() {
 begin_node_creation_transaction() {
     local label="$1"
 
+    confirm_singbox_service_change || return 1
     if ! begin_node_transaction; then
         err "无法创建受保护的节点事务，未修改 $label 节点。"
         return 1
@@ -7084,8 +7130,10 @@ accept_node_deletion_result() {
 
 finish_node_deletion() {
     local label="$1" singbox_available="$2" cleanup_mode="$3" port_unknown="$4" was_active="$5"
+    local drop_mode=normal
+    [ "$singbox_available" -eq 1 ] || drop_mode=only-free
 
-    if [ "$cleanup_mode" -eq 0 ] && ! firewall_complete_port_transition; then
+    if [ "$cleanup_mode" -eq 0 ] && ! firewall_complete_port_transition "$drop_mode"; then
         fail_after_node_rollback "主机防火墙端口同步失败" "删除前" || true
         return 1
     fi
@@ -7142,7 +7190,7 @@ delete_node_protocol() {
         if command -v sing-box >/dev/null 2>&1; then
             require_node_commands "删除节点" jq ss sha256sum || return 1
         else
-            # 仅清理残留配置不需要监听检查，避免为已卸载的 sing-box 强制要求 ss。
+            # 离线清理允许缺少 ss。无法确认端口空闲时保留防火墙放行。
             require_node_commands "删除节点" jq sha256sum || return 1
         fi
     fi
@@ -7217,6 +7265,7 @@ delete_node_protocol() {
         fi
     fi
 
+    confirm_singbox_service_change || return 1
     prepare_node_deletion_transaction \
         "$transaction_validation" "$cleanup_mode" "$node_port" "$firewall_drop_udp" || return 1
     if [ "$singbox_available" -eq 1 ] &&
@@ -7945,6 +7994,7 @@ prepare_singbox_update_inputs() {
         return 1
     fi
     if node_core_artifacts_present; then
+        confirm_singbox_service_change || return 1
         ensure_node_dependencies || return 1
         require_valid_node_state_if_present || {
             err "节点配置完整性未通过，已拒绝更新 sing-box。"
@@ -9446,8 +9496,7 @@ ntp_package_installed() {
 
     case "$OS" in
         debian)
-            dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null |
-                grep -qx 'install ok installed'
+            debian_package_installed "$package"
             ;;
         redhat)
             rpm -q "$package" >/dev/null 2>&1
@@ -9458,36 +9507,40 @@ ntp_package_installed() {
     esac
 }
 
+ntp_package_state() {
+    if ntp_package_installed "$1"; then
+        printf 'installed\n'
+    elif [ "$?" -eq 1 ]; then
+        printf 'absent\n'
+    else
+        err "无法确认 $1 软件包状态。"
+        return 1
+    fi
+}
+
 restore_ntp_packages_to_state() {
     local chrony_state="$1" timesyncd_state="${2:-}" failed=0
+    local current
 
     case "$chrony_state" in installed|absent) ;; *) return 1 ;; esac
     case "$OS" in
         debian)
             case "$timesyncd_state" in installed|absent) ;; *) return 1 ;; esac
             export DEBIAN_FRONTEND=noninteractive
-            if [ "$chrony_state" = "absent" ]; then
-                if ntp_package_installed chrony &&
-                    ! apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y chrony; then
-                    failed=1
+            current="$(ntp_package_state chrony)" || return 1
+            if [ "$current" != "$chrony_state" ]; then
+                if [ "$chrony_state" = absent ]; then
+                    apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y chrony || failed=1
+                else
+                    apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" install -y chrony || failed=1
                 fi
-                if [ "$timesyncd_state" = "installed" ]; then
-                    ntp_package_installed systemd-timesyncd ||
-                        apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" install -y systemd-timesyncd ||
-                        failed=1
-                elif ntp_package_installed systemd-timesyncd &&
-                    ! apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y systemd-timesyncd; then
-                    failed=1
-                fi
-            else
-                ntp_package_installed chrony ||
-                    apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" install -y chrony ||
-                    failed=1
-                if [ "$timesyncd_state" = "absent" ] &&
-                    ntp_package_installed systemd-timesyncd &&
-                    ! apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y systemd-timesyncd; then
-                    failed=1
-                fi
+            fi
+            # chrony 的安装可能已移除冲突的 timesyncd，修改后重新读取。
+            current="$(ntp_package_state systemd-timesyncd)" || return 1
+            if [ "$timesyncd_state" = absent ] && [ "$current" = installed ]; then
+                apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y systemd-timesyncd || failed=1
+            elif [ "$chrony_state" = absent ] && [ "$timesyncd_state" = installed ] && [ "$current" = absent ]; then
+                apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" install -y systemd-timesyncd || failed=1
             fi
             ;;
         redhat)
@@ -9658,7 +9711,7 @@ stop_chrony_before_restore() {
 
     systemctl stop "$svc" >/dev/null 2>&1 && return 0
     # 首次安装未成功时可能还没有服务，此时仍需恢复安装前的文件。
-    if ! ntp_package_installed chrony && ! systemd_unit_exists "$svc.service"; then
+    if [ "$(ntp_package_state chrony)" = absent ] && ! systemd_unit_exists "$svc.service"; then
         return 0
     fi
     err "无法停止 $svc，已保留 NTP 恢复记录。"
@@ -9837,7 +9890,8 @@ enable_ntp_sync() {
     svc="$(chrony_service_name)"
     conf="$(chrony_conf_path)"
     source_file="$CHRONY_SOURCE_FILE"
-    if ntp_package_installed chrony &&
+    chrony_package="$(ntp_package_state chrony)" || return 1
+    if [ "$chrony_package" = installed ] &&
         systemd_unit_exists "${svc}.service" &&
         chrony_sources_are_current; then
         if ntp_service_state_is_healthy "$svc"; then
@@ -9864,9 +9918,8 @@ enable_ntp_sync() {
         return 1
     fi
 
-    ntp_package_installed chrony && chrony_package="installed"
-    if [ "$OS" = "debian" ] && ntp_package_installed systemd-timesyncd; then
-        timesyncd_package="installed"
+    if [ "$OS" = "debian" ]; then
+        timesyncd_package="$(ntp_package_state systemd-timesyncd)" || return 1
     fi
     if systemd_unit_exists "${svc}.service"; then
         chrony_unit="present"
@@ -16225,6 +16278,11 @@ firewall_stage_port_transition() {
     transition_dir="$ACTIVE_FIREWALL_TRANSITION_DIR"
     # 新规则和快照使用同一次采集的 SSH 配置与监听并集。准备期间只写临时目录。
     firewall_build_target_config "$transition_dir/target.nft" "$tcp_ports" "$udp_ports" || return 1
+    # 快照和目标均来自磁盘。先排除运行态漂移，避免切换或回滚覆盖临时规则。
+    if ! firewall_live_direct_ports_match "$transition_dir/input.nft"; then
+        err "无法确认主机防火墙当前放行端口与磁盘配置一致，已取消切换。请核对实际规则后再更新防火墙。"
+        return 1
+    fi
     firewall_write_ssh_safe_snapshot "$FIREWALL_CONFIG" "$transition_dir/firewall.nft" "$FW_SSH_PORTS" || return 1
     printf '%s\n' "$drop_tcp" > "$transition_dir/drop-tcp.csv" || return 1
     printf '%s\n' "$drop_udp" > "$transition_dir/drop-udp.csv" || return 1
@@ -16297,6 +16355,17 @@ firewall_complete_port_transition() {
     IFS= read -r drop_udp < "$transition_dir/drop-udp.csv" || return 1
     drop_tcp="$(normalize_port_csv "$drop_tcp")" || return 1
     drop_udp="$(normalize_port_csv "$drop_udp")" || return 1
+    if [ "${1:-normal}" = only-free ]; then
+        # 离线删除每种协议至多一个旧端口。只撤销已确认空闲的协议，查询失败也要保留。
+        if [ -n "$drop_tcp" ] && { port_in_use_tcp "$drop_tcp" || [ "$?" -ne 1 ]; }; then
+            warn "无法确认 TCP $drop_tcp 已空闲，保留该端口放行。"
+            drop_tcp=""
+        fi
+        if [ -n "$drop_udp" ] && { port_in_use_udp "$drop_udp" || [ "$?" -ne 1 ]; }; then
+            warn "无法确认 UDP $drop_udp 已空闲，保留该端口放行。"
+            drop_udp=""
+        fi
+    fi
     firewall_sync_target_ports "" "" "$drop_tcp" "$drop_udp" 0 || return 1
     # 外层提交仍可能失败，届时必须能够恢复原端口集合。
     if [ -n "${ACTIVE_NODE_BACKUP:-}" ] || [ "${ACTIVE_SSH_FIREWALL_TRANSITION:-0}" = "1" ]; then
@@ -18003,6 +18072,16 @@ EOF
 uninstall_singbox_and_nodes() {
     local failed=0 package_remove_failed=0
     local was_active=0 was_enabled=0 require_vpsbox_process=0
+    local debian_installed=0
+
+    if [ "$OS" = debian ]; then
+        if singbox_package_installed; then
+            debian_installed=1
+        elif [ "$?" -ne 1 ]; then
+            err "无法确认 sing-box 软件包状态，已取消卸载。"
+            return 1
+        fi
+    fi
 
     if service_manager_is_active; then
         was_active=1
@@ -18034,7 +18113,7 @@ uninstall_singbox_and_nodes() {
             package_remove_failed=1
         fi
     elif [ "$OS" = "debian" ]; then
-        if singbox_package_installed &&
+        if [ "$debian_installed" -eq 1 ] &&
             ! apt_get_bounded "$PACKAGE_INSTALL_TIMEOUT" purge -y sing-box; then
             package_remove_failed=1
         fi
@@ -19005,6 +19084,7 @@ start_service_action() {
         warn "当前没有节点配置，请先创建节点。"
         return 0
     fi
+    confirm_singbox_service_change || return 1
     repair_node_uri_cache_best_effort "启动 sing-box 前"
 
     if service_is_running &&
@@ -19041,6 +19121,7 @@ restart_service_action() {
         warn "当前没有节点配置，请先创建节点。"
         return 0
     fi
+    confirm_singbox_service_change || return 1
     repair_node_uri_cache_best_effort "重启 sing-box 前"
     install_singbox_if_missing || return 1
     if ! check_node_config_set; then

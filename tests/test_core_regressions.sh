@@ -428,6 +428,8 @@ test_ssh_access_controls_are_checked_before_mutation() {
 test_ss_password_generation_failure_rolls_back_before_mutation() {
     (
         local event_log="$TEST_TMP/password-failure-events"
+        mock_singbox_update_service_files "$TEST_TMP/password-failure-units"
+        service_manager_is_active() { return 1; }
         CONFIG_DIR="$TEST_TMP/password-failure-config"
         URI_FILE="$CONFIG_DIR/vpsbox-uri.txt"
         ACTIVE_NODE_BACKUP=""
@@ -2973,6 +2975,8 @@ test_service_restore_checks_final_state() {
 test_start_service_action_healthy_is_noop() {
     (
         local log="$TEST_TMP/start-service-healthy.log"
+        mock_singbox_update_service_files "$TEST_TMP/healthy-units"
+        service_manager_is_active() { return 0; }
         : > "$log"
         require_valid_node_state_if_present() { return 0; }
         node_exists() { return 0; }
@@ -2996,6 +3000,7 @@ test_start_service_action_healthy_is_noop() {
 test_start_service_action_uses_light_start() {
     (
         local log="$TEST_TMP/start-service-light.log"
+        mock_singbox_update_service_files "$TEST_TMP/light-units"
         : > "$log"
         require_valid_node_state_if_present() { return 0; }
         node_exists() { return 0; }
@@ -3127,10 +3132,12 @@ test_test_mode_blocks_real_service_mutation() {
 test_protocol_specific_listener_checks() {
     (
         local tcp_ready=1 udp_ready=0
+        local owner=4321
+        singbox_config_pids() { printf '%s\n' 123 4321; }
         ss() {
             case "$*" in
-                '-H -ltn') [ "$tcp_ready" -eq 1 ] && printf '%s\n' 'LISTEN 0 4096 0.0.0.0:43333 0.0.0.0:*' ;;
-                '-H -lun') [ "$udp_ready" -eq 1 ] && printf '%s\n' 'UNCONN 0 0 0.0.0.0:43333 0.0.0.0:*' ;;
+                '-H -ltn'|'-H -ltnp') [ "$tcp_ready" -eq 0 ] || printf 'LISTEN 0 4096 0.0.0.0:43333 0.0.0.0:* users:(("app",pid=%s,fd=3))\n' "$owner" ;;
+                '-H -lun'|'-H -lunp') [ "$udp_ready" -eq 0 ] || printf '%s\n' 'UNCONN 0 0 0.0.0.0:43333 0.0.0.0:* users:(("app",pid=4321,fd=4))' ;;
             esac
         }
 
@@ -3143,6 +3150,14 @@ test_protocol_specific_listener_checks() {
         fi
         udp_ready=1
         port_listener_ready 43333 both || fail "SS 的 TCP 与 UDP 都监听时应通过"
+        owner=1234
+        port_in_use_tcp 43333 || fail '其他进程也会占用端口'
+        if port_listener_ready 43333 both; then fail 'TCP 来自其他进程，不能通过双协议验收'; fi
+        if port_listener_ready 43333 tcp; then fail 'PID 前缀相同不得通过'; fi
+        ss() { echo 'LISTEN 0 128 127.0.0.1:43333 0.0.0.0:*'; }
+        local status=0
+        port_listener_ready 43333 tcp || status=$?
+        assert_eq 2 "$status" '缺少进程信息时不能判定监听正常'
         if port_conflicts_with_existing_node 43333 both both; then
             fail "重建 Shadowsocks 时，原节点占用的 TCP/UDP 不应被误判为外部冲突"
         fi
@@ -4165,6 +4180,8 @@ test_read_only_node_actions_do_not_install_dependencies() {
 test_singbox_update_prepares_dependencies_before_validation() {
     (
         local event_log="$TEST_TMP/update_singbox-dependency-order.log"
+        mock_singbox_update_service_files "$TEST_TMP/dependency-order-units"
+        service_manager_is_active() { return 1; }
         : > "$event_log"
 
         node_core_artifacts_present() { return 0; }

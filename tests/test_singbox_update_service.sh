@@ -34,6 +34,8 @@ setup_service_update_case() {
     chmod 640 "$SINGBOX_TEST_SERVICE_ROOT/$case_entry"
     cp -a "$SINGBOX_TEST_SERVICE_ROOT/$case_entry" "$case_root/original"
     : > "$case_root/events"
+    # 既有回滚用例从用户已同意切换自定义服务的场景开始。拒绝及 EOF 另行测试。
+    exec <<< YES
 
     # 节点校验、包安装、进程与服务管理均使用替身；事务、文件恢复和状态恢复用生产函数。
     singbox_binary_is_package_managed() { return 0; }
@@ -305,6 +307,36 @@ test_update_managed_service_restore_requires_original_process() {
     )
 }
 
+test_custom_service_requires_explicit_consent() {
+    local action
+    require_root_permission_semantics || return "$?"
+    for action in update_singbox start_service_action restart_service_action begin_node_creation_transaction; do
+        (
+            setup_service_update_case "guard-$action"
+            ensure_node_runtime_commands() { :; }
+            prepare_singbox_update_transaction() { fail '未确认时不得准备更新事务'; }
+            begin_node_transaction() { fail '未确认时不得创建节点事务'; }
+            install_singbox_if_missing() { fail '未确认时不得安装或改写服务'; }
+            if "$action" SS </dev/null >"$case_root/out" 2>&1; then fail '未确认时不得接管'; fi
+            assert_file_contains "$case_root/out" '自定义'
+            assert_service_update_restored 1 1 0
+        )
+    done
+    (
+        setup_service_update_case guard-stopped
+        case_active=0
+        prepare_singbox_update_transaction() { fail '不得覆盖已停止的自定义服务'; }
+        if update_singbox <<< n >"$case_root/out" 2>&1; then fail '不得自动接管停止的自定义服务'; fi
+        assert_file_contains "$case_root/out" '自定义'
+        assert_service_update_restored 0 1 0
+        confirm_singbox_service_change <<< YES
+        singbox_service_definition_is_current() { :; }
+        confirm_singbox_service_change </dev/null || fail '模板一致不应要求确认'
+        case_active=1
+        if confirm_singbox_service_change </dev/null; then fail '模板一致但运行自定义配置也要确认'; fi
+    )
+}
+
 test_update_checks_running_node_listeners_before_commit() {
     local scenario
     require_root_permission_semantics || return "$?"
@@ -318,11 +350,11 @@ test_update_checks_running_node_listeners_before_commit() {
             ss() {
                 printf 'ss:%s\n' "$*" >> "$case_root/events"
                 case "$*" in
-                    '-H -ltn')
-                        [ "$scenario" = missing-vless ] || printf 'LISTEN 0 128 0.0.0.0:20002 0.0.0.0:*\n'
-                        [ "$scenario" = missing-ss-tcp ] || printf 'LISTEN 0 128 0.0.0.0:20001 0.0.0.0:*\n' ;;
-                    '-H -lun')
-                        [ "$scenario" = missing-ss-udp ] || printf 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:*\n' ;;
+                    '-H -ltnp')
+                        [ "$scenario" = missing-vless ] || printf 'LISTEN 0 128 0.0.0.0:20002 0.0.0.0:* users:(("sing-box",pid=424242,fd=3))\n'
+                        [ "$scenario" = missing-ss-tcp ] || printf 'LISTEN 0 128 0.0.0.0:20001 0.0.0.0:* users:(("sing-box",pid=424242,fd=3))\n' ;;
+                    '-H -lunp')
+                        [ "$scenario" = missing-ss-udp ] || printf 'UNCONN 0 0 0.0.0.0:20001 0.0.0.0:* users:(("sing-box",pid=424242,fd=3))\n' ;;
                     *) return 2 ;;
                 esac
             }
@@ -341,7 +373,7 @@ test_update_checks_running_node_listeners_before_commit() {
                         assert_file_not_contains "$case_root/events" '^(ss:|start)'
                     else
                         assert_eq 1 "$case_active"
-                        assert_file_contains "$case_root/events" '^ss:-H -lun$'
+                        assert_file_contains "$case_root/events" '^ss:-H -lunp$'
                     fi ;;
             esac
         )
@@ -724,6 +756,7 @@ test_menu_restart_interruption_restores_service() {
 }
 
 tests=(
+    test_custom_service_requires_explicit_consent
     test_update_commit_failure_respects_pending_marker
     test_update_failure_does_not_replace_binary_while_still_active
     test_update_rejects_version_output_on_command_failure
