@@ -196,12 +196,8 @@ test_security_group_suggestions_exclude_dhcp_clients() {
         ss() { emit_public_listener_sample; }
         show_ports_security_group
     })"
-    printf '%s\n' "$output" | grep -Eq '^TCP 80$' || fail "自检应建议放行 Caddy TCP 80"
-    printf '%s\n' "$output" | grep -Eq '^TCP 443$' || fail "自检应建议放行 Caddy TCP 443"
-    printf '%s\n' "$output" | grep -Eq '^UDP 443$' || fail "自检应建议放行 Caddy UDP 443"
-    if printf '%s\n' "$output" | grep -Eq '^UDP (68|546)$'; then
-        fail "DHCP 客户端端口不应进入普通入站放行建议"
-    fi
+    grep -Eq '^ TCP: 80,443,22222,30000$' <<< "$output" || fail "公网 TCP 候选端口错误"
+    grep -Eq '^ UDP: 443,30000$' <<< "$output" || fail "公网 UDP 候选端口不得包含 DHCP"
     printf '%s\n' "$output" | grep -Eq '^UDP[[:space:]]+68[[:space:]]+dhcpcd$' ||
         fail "DHCP 客户端监听仍应显示在非公网列表"
 }
@@ -311,7 +307,7 @@ test_stopped_public_service_is_removed_unless_extra() {
         detected_udp=''
         firewall_detect_allowed_ports
         assert_eq '80,443,8443,23333' "$FW_ALLOWED_TCP" "只应移除已停止的普通服务，保留默认端口"
-        assert_eq '5353' "$FW_ALLOWED_UDP" "额外 UDP 应在服务停止后继续保留"
+        assert_eq '5353' "$FW_ALLOWED_UDP" "自定义 UDP 应在服务停止后继续保留"
     )
 }
 
@@ -585,11 +581,11 @@ test_view_rules_reads_live_nft_instead_of_current_listeners() {
 
         firewall_view_rules > "$output"
 
-        assert_file_contains "$output" '主机入站[[:space:]]+TCP[[:space:]]+23333,31423'
-        assert_file_contains "$output" '主机入站[[:space:]]+UDP[[:space:]]+31423'
-        assert_file_contains "$output" 'Docker 转发[[:space:]]+TCP[[:space:]]+18080'
-        assert_file_contains "$output" 'Docker 转发[[:space:]]+UDP[[:space:]]+18443'
-        assert_file_contains "$output" '额外 DNAT[[:space:]]+TCP[[:space:]]+20000'
+        grep -A2 '^ 主机入站$' "$output" | grep -q '^ TCP: 23333,31423$' || fail '主机入站 TCP 端口不符'
+        grep -A2 '^ 主机入站$' "$output" | grep -q '^ UDP: 31423$' || fail '主机入站 UDP 端口不符'
+        grep -A2 '^ Docker 转发$' "$output" | grep -q '^ TCP: 18080$' || fail 'Docker 转发 TCP 端口不符'
+        grep -A2 '^ Docker 转发$' "$output" | grep -q '^ UDP: 18443$' || fail 'Docker 转发 UDP 端口不符'
+        grep -A2 '^ 自定义 DNAT$' "$output" | grep -q '^ TCP: 20000$' || fail '额外 DNAT TCP 端口不符'
         assert_file_not_contains "$output" '(^|[^0-9])(68|546|80|443|8443)([^0-9]|$)' \
             "未实际放行的新监听和 DHCP 客户端端口不得显示"
         assert_no_forbidden "查看实际规则时重新扫描了当前监听"
@@ -608,8 +604,8 @@ test_view_rules_inactive_reports_no_live_ports_without_scanning() {
 
         firewall_view_rules > "$output"
 
-        assert_file_contains "$output" '主机入站[[:space:]]+TCP[[:space:]]+-$'
-        assert_file_contains "$output" '防火墙：配置存在但未运行'
+        grep -A2 '^ 主机入站$' "$output" | grep -q '^ TCP: -$' || fail '主机入站 TCP 端口不符'
+        assert_file_contains "$output" '配置存在但未运行'
         assert_file_contains "$output" '当前没有正在生效的 vpsbox 防火墙规则'
         assert_no_forbidden "停用防火墙的查看操作读取了 live 表或扫描了期望端口"
     )
@@ -636,9 +632,16 @@ test_view_rules_distinguishes_missing_and_unknown_table() {
         done
         probe=absent
         firewall_view_rules > "$out"
-        assert_file_contains "$out" '防火墙：配置存在但未运行'
-        assert_file_contains "$out" '开机加载：无法确认'
+        assert_file_contains "$out" '配置存在但未运行'
+        assert_file_contains "$out" '开机自启动 +无法确认'
     )
+}
+
+test_firewall_port_columns_wrap_without_splitting_ports() {
+    assert_eq $' 自定义      10001,10002     30001,30002\n             10003           30003,30004\n                             30005' \
+        "$(ui_port_row 自定义 10001,10002,10003 30001,30002,30003,30004,30005)"
+    assert_eq $' Docker      3000,8080       -\n             8081,9000' \
+        "$(ui_port_row Docker 3000,8080,8081,9000 '')"
 }
 
 test_firewall_menu_distinguishes_scan_failure_from_empty() {
@@ -652,6 +655,7 @@ test_firewall_menu_distinguishes_scan_failure_from_empty() {
         ssh_effective_ports_csv() { echo 22; }
         ssh_listening_ports_csv() { echo 22; }
         load_protocol_state() { return 1; }
+        protocol_node_status() { echo absent; }
         clear() { :; }
         docker() { forbid '不应访问未经确认的 Docker 端点'; }
         docker_with_timeout() { forbid '不应访问未经确认的 Docker 端点'; }
@@ -659,13 +663,18 @@ test_firewall_menu_distinguishes_scan_failure_from_empty() {
         scan_status=1
         DOCKER_HOST=tcp://example.invalid:2375 firewall_menu <<< 0 > "$out"
         assert_no_forbidden '菜单在检查连接之前探测了 Docker'
-        assert_file_contains "$out" 'Docker TCP：无法确认'
-        assert_file_contains "$out" '其他公网 UDP：无法确认'
+        assert_file_contains "$out" 'Docker +无法确认'
+        assert_file_contains "$out" '其他公网 +.* +无法确认$'
         scan_status=0
         firewall_detect_docker_ports() { return 2; }
         firewall_menu <<< 0 > "$out"
-        assert_file_contains "$out" 'Docker TCP：daemon 不可用'
-        assert_file_contains "$out" '其他公网 UDP：-$'
+        assert_file_contains "$out" 'Docker +daemon 不可用'
+        assert_file_contains "$out" '其他公网 +.* +-$'
+        assert_file_contains "$out" '^ 节点 +- +-$'
+        protocol_node_status() { echo damaged; }
+        firewall_menu <<< 0 > "$out"
+        assert_file_contains "$out" '^ 节点 +无法确认 +无法确认$'
+        assert_file_contains "$out" '^ 其他公网 +无法确认 +无法确认$'
     )
 }
 
@@ -678,6 +687,7 @@ test_firewall_ssh_sources_match_menu_and_reject_partial_results() {
     require_valid_node_state_if_present() { :; }
     protocol_visible_exists() { return 1; }
     load_protocol_state() { return 1; }
+    protocol_node_status() { echo absent; }
     clear() { :; }
     firewall_detect_docker_ports() { return 2; }
     firewall_detect_public_listeners() { FW_PUBLIC_TCP=22,23333,4567; FW_PUBLIC_UDP=''; }
@@ -697,16 +707,16 @@ test_firewall_ssh_sources_match_menu_and_reject_partial_results() {
             if port_is_effective_ssh_port 22; then fail '不完整配置不得判定端口归属'; else assert_eq 2 "$?"; fi
         fi
         firewall_menu <<< 0 > "$out"
-        assert_file_contains "$out" 'SSH TCP：无法确认'
-        assert_file_contains "$out" '其他公网 TCP：无法确认'
+        assert_file_contains "$out" 'SSH +无法确认'
+        assert_file_contains "$out" '其他公网 +无法确认'
     done
     assert_no_forbidden
     fault=none
     firewall_detect_managed_ports
     assert_eq 22,23333 "$FW_SSH_PORTS"
     firewall_menu <<< 0 > "$out"
-    assert_file_contains "$out" "SSH TCP：$FW_SSH_PORTS$"
-    assert_file_contains "$out" '其他公网 TCP：4567$'
+    assert_file_contains "$out" "SSH +$FW_SSH_PORTS +-$"
+    assert_file_contains "$out" '其他公网 +4567 +-$'
 }
 
 test_view_rules_accepts_normalized_forward_priority_expression() {
@@ -720,8 +730,8 @@ test_view_rules_accepts_normalized_forward_priority_expression() {
         }
 
         firewall_view_rules > "$output"
-        assert_file_contains "$output" 'Docker 转发[[:space:]]+TCP[[:space:]]+18080'
-        assert_file_contains "$output" '防火墙：运行中'
+        grep -A2 '^ Docker 转发$' "$output" | grep -q '^ TCP: 18080$' || fail 'Docker 转发 TCP 端口不符'
+        assert_file_contains "$output" '^ ● 运行中 [|] nftables '
     )
 }
 
@@ -1296,7 +1306,7 @@ test_extra_port_actions_use_recovered_state() {
         assert_eq '|' "$(cat "$log")"
         pending=1
         firewall_extra_ports_menu <<< 0 > "$log"
-        assert_file_contains "$log" 'TCP：9100$'
+        assert_file_contains "$log" 'TCP: 9100 +UDP: 9200$'
         assert_file_not_contains "$log" '9101'
     )
 }
@@ -1357,9 +1367,9 @@ test_duplicate_extra_ports_are_noop_with_clear_message() {
             firewall_add_extra_port "$protocol" >"$output" 2>&1 ||
                 fail "重复 $protocol 端口应作为无变化成功返回"
             case "$protocol" in
-                tcp) expected='额外 TCP 列表已包含端口：443' ;;
-                udp) expected='额外 UDP 列表已包含端口：443' ;;
-                both) expected='额外 TCP/UDP 列表已包含端口：443' ;;
+                tcp) expected='自定义 TCP 列表已包含端口：443' ;;
+                udp) expected='自定义 UDP 列表已包含端口：443' ;;
+                both) expected='自定义 TCP/UDP 列表已包含端口：443' ;;
             esac
             assert_file_contains "$output" "$expected"
             assert_eq "$old_tcp" "$FW_EXTRA_TCP" "重复 $protocol 端口不得改动 TCP 状态"
@@ -1893,12 +1903,12 @@ test_inactive_extra_ports_report_save_failure() {
         firewall_prompt_port() { printf '443\n'; }
         firewall_control_plane_present() { return 1; }
         firewall_save_inactive_state() { return 1; }
-        if firewall_remove_extra_port tcp > "$output" 2>&1; then fail '移除额外端口保存失败时应返回失败'; fi
-        assert_file_contains "$output" '额外端口保存失败'
-        assert_file_not_contains "$output" '额外端口已保存'
-        if firewall_clear_extra_ports <<< YES > "$output" 2>&1; then fail '清空额外端口保存失败时应返回失败'; fi
-        assert_file_contains "$output" '额外端口保存失败'
-        assert_file_not_contains "$output" '额外端口已保存'
+        if firewall_remove_extra_port tcp > "$output" 2>&1; then fail '移除自定义端口保存失败时应返回失败'; fi
+        assert_file_contains "$output" '自定义端口保存失败'
+        assert_file_not_contains "$output" '自定义端口已保存'
+        if firewall_clear_extra_ports <<< YES > "$output" 2>&1; then fail '清空自定义端口保存失败时应返回失败'; fi
+        assert_file_contains "$output" '自定义端口保存失败'
+        assert_file_not_contains "$output" '自定义端口已保存'
     )
 }
 
@@ -2837,6 +2847,7 @@ main() {
         test_view_rules_reads_live_nft_instead_of_current_listeners
         test_view_rules_inactive_reports_no_live_ports_without_scanning
         test_view_rules_distinguishes_missing_and_unknown_table
+        test_firewall_port_columns_wrap_without_splitting_ports
         test_firewall_menu_distinguishes_scan_failure_from_empty
         test_firewall_ssh_sources_match_menu_and_reject_partial_results
         test_view_rules_accepts_normalized_forward_priority_expression

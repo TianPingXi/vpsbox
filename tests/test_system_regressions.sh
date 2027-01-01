@@ -659,6 +659,8 @@ test_installed_chrony_config_drift_skips_package_manager() {
         systemctl() {
             case "$*" in
                 'is-active --quiet chrony'|'is-enabled --quiet chrony') return 0 ;;
+                'is-active chrony') echo active ;;
+                'is-enabled chrony') echo enabled ;;
                 'stop chrony'|'enable --now chrony') return 0 ;;
                 *) return 1 ;;
             esac
@@ -929,6 +931,48 @@ test_ntp_unsynchronized_status_is_nonfatal() {
     )
 }
 
+test_unreadable_service_state_blocks_snapshots() {
+    (
+        local fault=active log="$TEST_TMP/state-queries" a b
+        : > "$log"
+        is_systemd() { :; }
+        systemctl() {
+            case "$1:$fault" in
+                list-unit-files:empty) echo '0 unit files listed.'; return 1 ;;
+                list-unit-files:unknown|is-active:active|is-enabled:enabled) return 1 ;;
+                list-unit-files:*) echo "$2 enabled enabled" ;;
+                is-active:empty) echo inactive; return 4 ;;
+                is-enabled:empty) echo not-found; return 4 ;;
+                is-active:*) echo inactive; return 3 ;;
+                is-enabled:*) echo disabled; return 1 ;;
+                *) echo "$*" >> "$log"; return 1 ;;
+            esac
+        }
+        arm_ntp_service_runtime_rollback() { echo armed >> "$log"; return 1; }
+        service_stop() { :; }
+        service_disable() { :; }
+        stop_singbox_config_processes() { :; }
+        singbox_config_pids() { :; }
+        for fault in active enabled; do
+            if singbox_service_snapshot a b 2>/dev/null; then fail '状态不明时不得生成服务快照'; fi
+            if restore_singbox_service_state 0 0; then fail '不能用查询失败证明已停服或已禁用'; fi
+            if repair_ntp_service_state chrony >/dev/null 2>&1; then fail '状态不明时不能修复时间服务'; fi
+        done
+        fault=unknown
+        if repair_ntp_service_state chrony >/dev/null 2>&1; then fail '列表查询失败不得推断服务不存在'; fi
+        if restore_ntp_unit_state chrony absent disabled inactive; then fail '查询失败不得报告已恢复'; fi
+        assert_empty_file "$log" '状态不明时不得登记回滚或修改服务'
+        fault=empty
+        restore_ntp_unit_state chrony absent disabled inactive
+        singbox_service_snapshot a b
+        assert_eq 0:0 "$a:$b"
+        fault=stopped
+        singbox_service_snapshot a b
+        assert_eq 0:0 "$a:$b"
+        restore_singbox_service_state 0 0
+    )
+}
+
 test_ntp_service_drift_uses_light_repair() {
     (
         local log="$TEST_TMP/ntp-service-repair.log"
@@ -938,6 +982,10 @@ test_ntp_service_drift_uses_light_repair() {
         systemd_unit_exists() { [ "$1" = "systemd-timesyncd.service" ]; }
         systemctl() {
             case "$*" in
+                'is-enabled chrony') if [ "$mock_chrony_enabled" = 1 ]; then echo enabled; else echo disabled; return 1; fi ;;
+                'is-active chrony') if [ "$mock_chrony_active" = 1 ]; then echo active; else echo inactive; return 3; fi ;;
+                'is-enabled systemd-timesyncd') if [ "$mock_timesyncd_enabled" = 1 ]; then echo enabled; else echo disabled; return 1; fi ;;
+                'is-active systemd-timesyncd') if [ "$mock_timesyncd_active" = 1 ]; then echo active; else echo inactive; return 3; fi ;;
                 'is-enabled --quiet chrony') [ "$mock_chrony_enabled" -eq 1 ] ;;
                 'is-active --quiet chrony') [ "$mock_chrony_active" -eq 1 ] ;;
                 'is-enabled --quiet systemd-timesyncd') [ "$mock_timesyncd_enabled" -eq 1 ] ;;
@@ -987,13 +1035,13 @@ test_ntp_light_repair_reports_restore_outcome() {
                         [ "$mock_chrony_enabled_state" = enabled ]
                         ;;
                     'is-active --quiet chrony')
-                        [ "$mock_chrony_active_state" = active ]
+                        [ "$mock_chrony_active_state" = active ] || return 3
                         ;;
                     'is-enabled --quiet systemd-timesyncd')
                         [ "$mock_timesyncd_enabled_state" = enabled ]
                         ;;
                     'is-active --quiet systemd-timesyncd')
-                        [ "$mock_timesyncd_active_state" = active ]
+                        [ "$mock_timesyncd_active_state" = active ] || return 3
                         ;;
                     'enable chrony')
                         [ "$mock_chrony_enabled_state" != masked ] || return 23
@@ -1025,7 +1073,7 @@ test_ntp_light_repair_reports_restore_outcome() {
                         ;;
                     'is-active chrony')
                         printf '%s\n' "$mock_chrony_active_state"
-                        [ "$mock_chrony_active_state" = active ]
+                        [ "$mock_chrony_active_state" = active ] || return 3
                         ;;
                     'is-enabled systemd-timesyncd')
                         printf '%s\n' "$mock_timesyncd_enabled_state"
@@ -1033,7 +1081,7 @@ test_ntp_light_repair_reports_restore_outcome() {
                         ;;
                     'is-active systemd-timesyncd')
                         printf '%s\n' "$mock_timesyncd_active_state"
-                        [ "$mock_timesyncd_active_state" = active ]
+                        [ "$mock_timesyncd_active_state" = active ] || return 3
                         ;;
                     *) return 1 ;;
                 esac
@@ -1093,10 +1141,10 @@ test_ntp_light_repair_is_covered_by_runtime_cleanup() {
                 'disable systemd-timesyncd') observed_timesyncd_enabled=disabled ;;
                 'start systemd-timesyncd') observed_timesyncd_active=active ;;
                 'stop systemd-timesyncd') observed_timesyncd_active=inactive ;;
-                'is-enabled chrony') printf '%s\n' "$observed_chrony_enabled" ;;
-                'is-active chrony') printf '%s\n' "$observed_chrony_active" ;;
-                'is-enabled systemd-timesyncd') printf '%s\n' "$observed_timesyncd_enabled" ;;
-                'is-active systemd-timesyncd') printf '%s\n' "$observed_timesyncd_active" ;;
+                'is-enabled chrony') echo "$observed_chrony_enabled"; [ "$observed_chrony_enabled" = enabled ] || return 1 ;;
+                'is-active chrony') echo "$observed_chrony_active"; [ "$observed_chrony_active" = active ] || return 3 ;;
+                'is-enabled systemd-timesyncd') echo "$observed_timesyncd_enabled"; [ "$observed_timesyncd_enabled" = enabled ] || return 1 ;;
+                'is-active systemd-timesyncd') echo "$observed_timesyncd_active"; [ "$observed_timesyncd_active" = active ] || return 3 ;;
                 *) return 1 ;;
             esac
         }
@@ -1163,7 +1211,8 @@ test_enable_ntp_failure_stages_enter_runtime_rollback() {
             systemctl() {
                 printf 'systemctl:%s\n' "$*" >> "$log"
                 case "$*" in
-                    'is-active --quiet systemd-timesyncd'|'is-enabled --quiet systemd-timesyncd') return 0 ;;
+                    'is-active systemd-timesyncd') echo active ;;
+                    'is-enabled systemd-timesyncd') echo enabled ;;
                     'stop chrony') [ "$stage" != stop ] ;;
                     'enable --now chrony')
                         [ "$stage" != enable ] || return 23
@@ -1234,6 +1283,8 @@ test_ntp_pre_mutation_snapshot_failures_clear_new_tracking() {
             systemctl() {
                 case "$*" in
                     'is-active --quiet chrony'|'is-enabled --quiet chrony') return 0 ;;
+                    'is-active chrony') echo active ;;
+                    'is-enabled chrony') echo enabled ;;
                     *) forbid "NTP 快照建立前不得修改服务：$*" ;;
                 esac
             }
@@ -3715,7 +3766,10 @@ test_ssh_retired_port_hints_respect_firewall_defaults() {
 }
 
 test_ssh_restore_menu_copy_is_exact() {
-    assert_file_contains "$REPO_DIR/vpsbox.sh" '^ \[2\] 恢复 SSH 端口为 22$' \
+    firewall_runtime_state() { echo 运行中; }
+    ssh_port_state() { echo 23333; }
+    ssh_port_change_menu <<< 0 > "$TEST_TMP/ssh-menu"
+    assert_file_contains "$TEST_TMP/ssh-menu" '^ [[]2[]]  恢复 SSH 端口为 22$' \
         "SSH 恢复菜单文案必须精确"
     assert_file_contains "$REPO_DIR/vpsbox.sh" \
         '^            2\) run_menu_action restore_ssh_port_to_22; pause ;;$'
@@ -4310,9 +4364,9 @@ test_restore_system_changes_clears_success_and_preserves_failed_group() {
             '^(BACKUP_JOURNALD_CONF|APPLIED_JOURNALD_CONF|PENDING_JOURNALD_CONF)='
         [ ! -e "$CHANGE_BACKUP_DIR/JOURNALD_CONF" ] ||
             fail "成功项目必须立即清理自己的备份"
-        assert_file_contains "$output" '恢复成功：1 项'
-        assert_file_contains "$output" '恢复失败：1 项'
-        assert_file_contains "$output" '无记录：4 项'
+        assert_file_contains "$output" '恢复成功 +1 项'
+        assert_file_contains "$output" '恢复失败 +1 项'
+        assert_file_contains "$output" '无记录 +4 项'
         assert_no_forbidden "失败组预检后仍执行了系统服务修改"
     )
 }
@@ -4490,6 +4544,7 @@ main() {
         test_enable_ntp_healthy_is_noop
         test_enable_ntp_rejects_incomplete_existing_metadata_before_backup
         test_ntp_unsynchronized_status_is_nonfatal
+        test_unreadable_service_state_blocks_snapshots
         test_ntp_service_drift_uses_light_repair
         test_ntp_light_repair_reports_restore_outcome
         test_ntp_light_repair_is_covered_by_runtime_cleanup

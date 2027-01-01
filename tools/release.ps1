@@ -64,7 +64,7 @@ function Get-ReadmeVersionFromText {
     )
     $menuMatches = [regex]::Matches(
         $Text,
-        '(?m)^ 版本：(v[0-9]+\.[0-9]+\.[0-9]+)\r?$'
+        '(?m)^ vpsbox (v[0-9]+\.[0-9]+\.[0-9]+) +快捷命令: vpsbox\r?$'
     )
     if ($summaryMatches.Count -ne 1 -or $menuMatches.Count -ne 1) {
         throw 'README.md 必须且只能包含一个规范的当前版本和一个主菜单版本。'
@@ -96,8 +96,8 @@ function Set-ReadmeVersionInText {
     )
     return [regex]::Replace(
         $updated,
-        '(?m)^ 版本：v[0-9]+\.[0-9]+\.[0-9]+(\r?)$',
-        (' 版本：{0}$1' -f $Version)
+        '(?m)^ vpsbox v[0-9]+\.[0-9]+\.[0-9]+( +快捷命令: vpsbox\r?)$',
+        (' vpsbox {0}$1' -f $Version)
     )
 }
 

@@ -129,7 +129,7 @@ test_versions_self_check_skips_missing_binary() {
         assert_empty_file "$VPSBOX_STATE_DIR/calls" '未安装时一键检测不得查询上游'
 
         show_singbox_version_advice 1 > "$out"
-        assert_file_contains "$out" '上游稳定版：v1\.14\.11'
+        assert_file_contains "$out" '上游版本 +v1\.14\.11'
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")" '管理菜单仍可主动刷新'
     )
 }
@@ -142,7 +142,7 @@ test_versions_self_check_upstream_only_is_info() {
         version_result=1.14.11
         self_check_node_stack > "$out"
         assert_file_contains "$out" 'OK.*sing-box.*1\.14\.9'
-        assert_file_contains "$out" 'INFO.*sing-box 版本.*受管：v1\.14\.9.*上游稳定版：v1\.14\.11.*尚未纳入'
+        assert_file_contains "$out" 'INFO.*sing-box 版本.*受管版本 +v1\.14\.9.*上游版本 +v1\.14\.11.*尚未纳入'
         assert_file_not_contains "$out" '可通过菜单更新'
         assert_eq 0 "$CHECK_WARN_COUNT" '只有上游版本较新时不应计入警告'
     )
@@ -152,7 +152,7 @@ test_versions_self_check_uses_shared_notice() {
     (
         setup_version_self_check selfcheck
         self_check_node_stack > "$VPSBOX_STATE_DIR/output"
-        assert_file_contains "$VPSBOX_STATE_DIR/output" 'WARN.*sing-box 版本.*受管：v1\.14\.9.*可通过菜单更新.*上游稳定版：v1\.14\.9'
+        assert_file_contains "$VPSBOX_STATE_DIR/output" 'WARN.*sing-box 版本.*受管版本 +v1\.14\.9.*上游版本 +v1\.14\.9.*可通过菜单更新'
         assert_eq 1 "$(wc -l < "$VPSBOX_STATE_DIR/calls")"
     )
 }

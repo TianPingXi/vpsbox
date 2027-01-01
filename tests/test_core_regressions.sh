@@ -703,10 +703,10 @@ check_singbox_uninstall_failure() {
         assert_eq "$original_enabled" "$service_enabled" "应恢复原自启状态"
         if [ "$lose_managed_process" -eq 1 ]; then
             assert_file_contains "$output" '原服务状态恢复失败'
-            assert_file_not_contains "$output" '已恢复 sing-box 原运行与自启状态'
+            assert_file_not_contains "$output" '已恢复 sing-box 原运行与开机自启动状态'
         else
             assert_eq "$original_active" "$service_active" "应恢复原运行状态"
-            assert_file_contains "$output" '已恢复 sing-box 原运行与自启状态'
+            assert_file_contains "$output" '已恢复 sing-box 原运行与开机自启动状态'
         fi
         if [ "$original_active" -eq 1 ]; then
             assert_file_contains "$service_log" '^start$'
@@ -1622,7 +1622,7 @@ test_view_node_link_is_read_only() {
         view_node_link > "$output" ||
             fail "兄弟节点损坏时仍应能查看健康 Shadowsocks 节点链接"
         assert_empty_file "$write_log" "查看节点链接不得写入 URI 缓存"
-        assert_file_contains "$output" 'Shadowsocks 节点'
+        assert_file_contains "$output" '^ Shadowsocks$'
         assert_file_contains "$output" '^ ss://'
         assert_file_not_contains "$output" '^ vless://' \
             "损坏的 VLESS 节点不得生成链接"
@@ -1716,13 +1716,13 @@ test_singbox_summary_line_states() {
         singbox_version() { printf '%s\n' "$mock_version"; }
         service_status_short() { printf '%s\n' "$mock_status"; }
 
-        assert_eq " sing-box：未安装" "$(singbox_summary_line)"
+        assert_eq " ○ sing-box   未安装" "$(singbox_summary_line)"
         mock_installed=1
-        assert_eq " sing-box：1.13.14 未运行" "$(singbox_summary_line)"
+        assert_eq " ● sing-box   1.13.14 未运行" "$(singbox_summary_line)"
         mock_status=运行中
-        assert_eq " sing-box：1.13.14 运行中" "$(singbox_summary_line)"
+        assert_eq " ● sing-box   1.13.14 运行中" "$(singbox_summary_line)"
         mock_version=""
-        assert_eq " sing-box：版本未知 运行中" "$(singbox_summary_line)"
+        assert_eq " ● sing-box   版本未知 运行中" "$(singbox_summary_line)"
     )
 }
 
@@ -1734,11 +1734,11 @@ test_ssh_port_summary_line_states() {
             printf '%s\n' "$mock_ports"
         }
 
-        assert_eq " SSH 端口：6384" "$(ssh_port_summary_line)"
+        assert_eq "   SSH 端口   6384" "$(ssh_port_summary_line)"
         mock_ports="22,6384"
-        assert_eq " SSH 端口：22,6384" "$(ssh_port_summary_line)"
+        assert_eq "   SSH 端口   22,6384" "$(ssh_port_summary_line)"
         mock_failed=1
-        assert_eq " SSH 端口：无法读取" "$(ssh_port_summary_line)"
+        assert_eq "   SSH 端口   无法读取" "$(ssh_port_summary_line)"
     )
 }
 
@@ -1770,39 +1770,12 @@ test_node_summary_orders_only_existing_protocols() {
         assert_eq "" "$(node_summary)" "未创建的协议不应显示状态区块"
         mock_vless=1
         node_summary > "$output"
-        assert_file_contains "$output" 'VLESS Reality 节点'
-        assert_file_not_contains "$output" 'Shadowsocks 节点' \
-            "未创建的 Shadowsocks 不应显示状态区块"
-
+        assert_file_contains "$output" 'VLESS Reality +vless-node'
+        assert_file_not_contains "$output" 'Shadowsocks'
         mock_ss=1
         node_summary > "$output"
-        awk '
-            /VLESS Reality 节点/ {
-                section = "vless"
-                vless_heading = NR
-                next
-            }
-            /Shadowsocks 节点/ {
-                section = "ss"
-                ss_heading = NR
-                next
-            }
-            section == "vless" && /状态：已创建/ { vless_status = 1 }
-            section == "vless" && /名称：vless-node/ { vless_name = 1 }
-            section == "vless" && /地址：vless[.]example[.]com/ { vless_address = 1 }
-            section == "vless" && /端口：30000/ { vless_port = 1 }
-            section == "ss" && /状态：已创建/ { ss_status = 1 }
-            section == "ss" && /名称：ss-node/ { ss_name = 1 }
-            section == "ss" && /地址：ss[.]example[.]com/ { ss_address = 1 }
-            section == "ss" && /端口：30001/ { ss_port = 1 }
-            END {
-                ok = vless_heading && ss_heading && vless_heading < ss_heading
-                ok = ok && vless_status && vless_name && vless_address && vless_port
-                ok = ok && ss_status && ss_name && ss_address && ss_port
-                exit(ok ? 0 : 1)
-            }
-        ' "$output" ||
-            fail "节点汇总必须按 VLESS、Shadowsocks 顺序显示各自状态、名称、地址和端口"
+        assert_eq $'----------------------------------------\n VLESS Reality    vless-node\n   vless.example.com:30000\n Shadowsocks      ss-node\n   ss.example.com:30001' \
+            "$(cat "$output")" "协议、名称和地址必须逐项对应"
         assert_file_not_contains "$output" '2022' \
             "Shadowsocks 状态名称不应包含 2022"
     )
@@ -1914,7 +1887,7 @@ test_self_check_distinguishes_listener_query_failure() {
     local out="$TEST_TMP/listener-failure.out"
     setup_self_check_node_probe
     self_check_node_stack > "$out"
-    assert_file_contains "$out" 'WARN.*sing-box[[:space:]]+[|].*版本.*无法'
+    assert_file_contains "$out" 'WARN.*sing-box[[:space:]]+.*版本.*无法'
     assert_file_contains "$out" 'WARN.*VLESS Reality 节点.*\[2001:db8::10\]:443.*无法.*监听'
     assert_file_not_contains "$out" '未监听|未完整监听'
     ss() { :; }
@@ -2039,11 +2012,11 @@ test_self_check_ports_fail_closed_before_suggestions() {
         self_check_ports_report > "$out"
     )
     assert_file_contains "$out" 'WARN.*端口扫描.*未完成'
-    assert_file_not_contains "$out" '入站|出站|^TCP 3306$'
+    assert_file_not_contains "$out" '入站|出站|^ TCP: 3306$'
     [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ] || fail "端口报告失败后必须清理临时文件"
     self_check_ports_report > "$out"
-    assert_file_contains "$out" '^TCP 3306$'
-    assert_file_contains "$out" '按需'
+    assert_file_contains "$out" '^ TCP: 3306$'
+    assert_file_contains "$out" '入站候选端口'
     assert_file_not_contains "$out" '需要安全组放行|^ALL$'
 }
 
@@ -2110,7 +2083,13 @@ test_self_check_timesyncd_fallback_distinguishes_sync_state() {
     systemctl() {
         case "$*" in
             'list-unit-files chrony.service') echo '0 unit files listed.'; return 1 ;;
-            'is-active --quiet systemd-timesyncd') [ "$running" = 1 ] ;;
+            'is-active systemd-timesyncd')
+                case "$running" in
+                    1) echo active ;;
+                    0) echo inactive; return 3 ;;
+                    absent) echo inactive; return 4 ;;
+                    *) return 1 ;;
+                esac ;;
             *) return 1 ;;
         esac
     }
@@ -2125,10 +2104,18 @@ test_self_check_timesyncd_fallback_distinguishes_sync_state() {
     assert_file_contains "$out" 'WARN.*NTP 同步.*无法确认'
     running=0
     self_check_system_basics > "$out"
+    assert_file_contains "$out" 'INFO.*NTP 同步.*未运行（systemd-timesyncd）'
+    running=absent
+    self_check_system_basics > "$out"
     assert_file_contains "$out" 'INFO.*NTP 同步.*未安装'
+    running=unknown
+    self_check_system_basics > "$out"
+    assert_file_contains "$out" 'WARN.*NTP 同步.*无法检测'
     systemctl() { return 1; }
     self_check_system_basics > "$out"
     assert_file_contains "$out" 'WARN.*NTP 同步.*无法检测'
+    systemd_unit_exists() { return 0; }
+    assert_eq 无法检测 "$(ntp_sync_state)" 'chrony 状态查询失败不能断言服务停止'
 }
 
 test_self_check_reports_unfinished_changes_without_writing() {
@@ -2257,41 +2244,36 @@ test_self_check_classifies_and_summarizes_results() {
             fail "重复执行一键检测仍应正常完成"
 
         for status in OK INFO WARN FAIL; do
-            count="$(awk -v status="$status" '$1 == status && $2 == "|" { count++ } END { print count + 0 }' "$first_output")"
+            count="$(awk -v status="$status" '$1 == status && $2 !~ /^[0-9]+$/ { count++ } END { print count + 0 }' "$first_output")"
             assert_file_contains "$first_output" \
-                "^检测结果：.*${status} ${count}([ /]|$)" \
+                "^ .*${status} ${count}( |$)" \
                 "摘要中的 $status 数量必须来自实际结果行"
         done
-        assert_eq "$(grep '^检测结果：' "$first_output")" \
-            "$(grep '^检测结果：' "$second_output")" \
+        assert_eq "$(grep '^ OK [0-9]' "$first_output")" \
+            "$(grep '^ OK [0-9]' "$second_output")" \
             "每次一键检测必须重新开始计数"
-        assert_eq 1 "$(grep -c '^检测结果：' "$first_output")" \
+        assert_eq 1 "$(grep -c '^ OK [0-9]' "$first_output")" \
             "一次检测只能输出一条结果摘要"
-        assert_eq 1 "$(grep -Fxc -- ' 状态   | 项目             | 结果' "$first_output")" \
-            "一键检测只能输出一个表头"
-        assert_eq 2 "$(grep -Fxc -- '--------+------------------+------------' "$first_output")" \
-            "一键检测表格必须包含表头分隔线和表尾"
         awk '
-            $0 == "--------+------------------+------------" {
-                separator_count++
-                if (separator_count == 2) footer = NR
-            }
+            /^ 系统信息$/ { system_row = NR; headers++ }
+            /^ 节点服务$/ { node = NR }
+            /^ 访问与安全$/ { security = NR }
+            /^ 网络与维护$/ { tune = NR }
             /PORTS_MARKER/ { marker = NR }
-            /^检测结果：/ { summary = NR }
-            END {
-                exit !(separator_count == 2 && footer < marker && marker < summary)
-            }
-        ' "$first_output" || fail "表尾、端口建议与检测摘要必须按固定顺序输出"
-        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+[|] 节点[[:space:]]+[|] 未创建' "$first_output")" \
+            /^ OK [0-9]/ { summary = NR }
+            END { exit !(headers == 1 && system_row < node && node < security &&
+                security < tune && tune < marker && marker < summary) }
+        ' "$first_output" || fail "各检测分组、端口建议和检测摘要顺序错误"
+        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+节点[[:space:]]+未创建' "$first_output")" \
             "未创建节点只能显示一条 INFO"
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] sing-box[[:space:]]+[|] 未安装'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+sing-box[[:space:]]+未安装'
         assert_file_not_contains "$first_output" '配置文件.*不存在|sing-box 状态' \
             "未创建节点不得重复报告派生状态"
-        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+[|] Fail2ban[[:space:]]+[|] 未安装' "$first_output")" \
+        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+Fail2ban[[:space:]]+未安装' "$first_output")" \
             "未安装 Fail2ban 只能显示一条 INFO"
-        assert_file_not_contains "$first_output" '（可选）|[|] Fail2ban 状态|[|] SSH 防护' \
+        assert_file_not_contains "$first_output" '（可选）|Fail2ban 状态|[[:space:]]SSH 防护' \
             "Fail2ban 未安装时不得输出重复状态行"
-        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+[|] 日志限制[[:space:]]+[|] 不支持' "$first_output")" \
+        assert_eq 1 "$(grep -Ec ' INFO[[:space:]]+日志限制[[:space:]]+不支持' "$first_output")" \
             "不支持 journald 限制只能显示一条准确的 INFO"
         assert_file_not_contains "$first_output" '日志最大占用|单个日志最大' \
             "不支持 journald 限制时不得输出派生值"
@@ -2300,29 +2282,27 @@ test_self_check_classifies_and_summarizes_results() {
         run_self_check > "$unsupported_journald_file_output" 2>&1 ||
             fail "非 systemd 环境存在 journald 残留配置时一键检测应正常完成"
         assert_file_contains "$unsupported_journald_file_output" \
-            'INFO[[:space:]]+[|] 日志限制[[:space:]]+[|] 不支持'
+            'INFO[[:space:]]+日志限制[[:space:]]+不支持'
         assert_file_not_contains "$unsupported_journald_file_output" \
-            'FAIL[[:space:]]+[|] 日志限制' \
+            'FAIL[[:space:]]+日志限制' \
             "非 systemd 环境不得把 journald 残留配置误报为失败"
         rm -f -- "$JOURNALD_VPSBOX_CONF"
 
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] BBR[[:space:]]+[|] 未启用'
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] fq[[:space:]]+[|] 未启用'
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] IPv6[[:space:]]+[|] 未检测到全局 IPv6'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+BBR[[:space:]]+未启用'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+fq[[:space:]]+未启用'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+IPv6[[:space:]]+未检测到全局 IPv6'
         assert_file_not_contains "$first_output" 'SSH 基础加固' \
             "一键检测不得继续显示已删除的 SSH 基础加固项目"
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] NTP 同步[[:space:]]+[|] 未安装'
-        assert_file_contains "$first_output" 'INFO[[:space:]]+[|] 主机防火墙[[:space:]]+[|] 未启用'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+NTP 同步[[:space:]]+未安装'
+        assert_file_contains "$first_output" 'INFO[[:space:]]+主机防火墙[[:space:]]+未启用'
         assert_file_contains "$first_output" \
-            'INFO[[:space:]]+[|] 首次安装[[:space:]]+[|] 历史未记录'
+            'INFO[[:space:]]+首次安装[[:space:]]+历史未记录'
         actual_labels="$(
-            awk -F '|' '
-                $1 ~ /^[[:space:]]*(OK|INFO|WARN|FAIL)[[:space:]]*$/ {
-                    label = $2
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", label)
-                    print label
-                }
-            ' "$first_output"
+            awk '/^ (OK|INFO|WARN|FAIL) +[^ 0-9]/ {
+                sub(/^ [A-Z]+ +/, "")
+                sub(/  +.*/, "")
+                print
+            }' "$first_output"
         )"
         assert_eq \
             $'运行用户\nvpsbox 命令\n首次安装\n运行时间\n系统时间\nNTP 同步\nsing-box\n回国流量限制\nIP 出站策略\n节点\n公网 IPv4\nSSH 端口\nFail2ban\n主机防火墙\nIPv6\nBBR\nfq\nTCP 缓冲区\n日志限制\n日志占用\n系统重启' \
@@ -2331,15 +2311,15 @@ test_self_check_classifies_and_summarizes_results() {
 
         mock_ipv6_state="已启用（3 个全局地址）"
         run_self_check > "$ipv6_ok_output" 2>&1 || fail "已启用 IPv6 的一键检测应正常完成"
-        assert_file_contains "$ipv6_ok_output" 'OK[[:space:]]+[|] IPv6[[:space:]]+[|] 已启用（3 个全局地址）'
+        assert_file_contains "$ipv6_ok_output" 'OK[[:space:]]+IPv6[[:space:]]+已启用（3 个全局地址）'
 
         mock_ipv6_state="已禁用"
         run_self_check > "$ipv6_external_output" 2>&1 || fail "外部禁用 IPv6 的一键检测应正常完成"
-        assert_file_contains "$ipv6_external_output" 'OK[[:space:]]+[|] IPv6[[:space:]]+[|] 已禁用'
+        assert_file_contains "$ipv6_external_output" 'OK[[:space:]]+IPv6[[:space:]]+已禁用'
 
         mock_ipv6_state="无法检测"
         run_self_check > "$ipv6_warn_output" 2>&1 || fail "IPv6 无法检测时一键检测仍应完成状态报告"
-        assert_file_contains "$ipv6_warn_output" 'WARN[[:space:]]+[|] IPv6[[:space:]]+[|] 无法检测'
+        assert_file_contains "$ipv6_warn_output" 'WARN[[:space:]]+IPv6[[:space:]]+无法检测'
         mock_ipv6_state="未检测到全局 IPv6"
 
         mkdir -p "$VPSBOX_STATE_DIR"
@@ -2352,29 +2332,29 @@ test_self_check_classifies_and_summarizes_results() {
         run_self_check > "$metadata_output" 2>&1 ||
             fail "有首次安装记录时一键检测应正常完成"
         assert_file_contains "$metadata_output" \
-            'OK[[:space:]]+[|] 首次安装[[:space:]]+[|] v1[.]0[.]44 / 2026-07-29T01:02:03Z'
+            'OK[[:space:]]+首次安装[[:space:]]+v1[.]0[.]44 / 2026-07-29T01:02:03Z'
         printf '%s\n' 'MALFORMED=keep-me' > "$INSTALL_METADATA_FILE"
         chmod 600 "$INSTALL_METADATA_FILE"
         run_self_check > "$metadata_invalid_output" 2>&1 ||
             fail "首次安装记录异常时一键检测仍应正常完成"
         assert_file_contains "$metadata_invalid_output" \
-            'WARN[[:space:]]+[|] 首次安装[[:space:]]+[|] 记录异常'
+            'WARN[[:space:]]+首次安装[[:space:]]+记录异常'
 
         mock_ntp_state=运行中
         mock_journald_state=已配置
         run_self_check > "$external_output" 2>&1 ||
             fail "外部 journald 限制已生效时一键检测应正常完成"
-        assert_file_contains "$external_output" 'WARN[[:space:]]+[|] NTP 同步[[:space:]]+[|] 运行中'
+        assert_file_contains "$external_output" 'WARN[[:space:]]+NTP 同步[[:space:]]+运行中'
         assert_file_contains "$external_output" \
-            'OK[[:space:]]+[|] 日志限制[[:space:]]+[|] 总上限 500M / 单文件 50M'
+            'OK[[:space:]]+日志限制[[:space:]]+总上限 500M / 单文件 50M'
         assert_file_not_contains "$external_output" '日志最大占用|单个日志最大' \
             "journald 静态限制应合并为一行"
 
         ports_ok=0
         run_self_check > "$scan_fail_output" 2>&1 ||
             fail "端口扫描失败仍应完成其余状态报告"
-        assert_file_contains "$scan_fail_output" 'WARN[[:space:]]+[|] 端口扫描[[:space:]]+[|] 未完成'
-        assert_eq 1 "$(grep -c '^检测结果：' "$scan_fail_output")" \
+        assert_file_contains "$scan_fail_output" 'WARN[[:space:]]+端口扫描[[:space:]]+未完成'
+        assert_eq 1 "$(grep -c '^ OK [0-9]' "$scan_fail_output")" \
             "端口扫描失败时仍只能输出一条摘要"
     )
     (
@@ -2424,28 +2404,28 @@ test_self_check_classifies_and_summarizes_results() {
 
         run_self_check > "$output" 2>&1 ||
             fail "包含 FAIL 结果的一键检测仍应作为状态报告正常完成"
-        assert_eq 1 "$(grep -Ec ' FAIL[[:space:]]+[|] 配置完整性[[:space:]]+[|] 未通过' "$output")" \
+        assert_eq 1 "$(grep -Ec ' FAIL[[:space:]]+配置完整性[[:space:]]+未通过' "$output")" \
             "节点完整性损坏只能报告一次"
         assert_file_not_contains "$output" '配置语法.*配置完整性未通过' \
             "节点完整性失败不得派生第二条语法失败"
-        assert_eq 1 "$(grep -Ec ' FAIL[[:space:]]+[|] Fail2ban[[:space:]]+[|]' "$output")" \
+        assert_eq 1 "$(grep -Ec ' FAIL[[:space:]]+Fail2ban[[:space:]]+' "$output")" \
             "Fail2ban 损坏只能合并为一条 FAIL"
-        assert_file_not_contains "$output" '[|] Fail2ban 状态|[|] SSH 防护' \
+        assert_file_not_contains "$output" 'Fail2ban 状态|[[:space:]]SSH 防护' \
             "Fail2ban 损坏不得恢复成三行重复结果"
         assert_file_contains "$output" '配置或 nftables 后端异常'
-        assert_file_contains "$output" 'FAIL[[:space:]]+[|] NTP 同步[[:space:]]+[|] 未运行'
-        assert_file_contains "$output" 'FAIL[[:space:]]+[|] 主机防火墙[[:space:]]+[|] 配置文件不完整或不安全'
-        assert_file_contains "$output" 'FAIL[[:space:]]+[|] 日志限制[[:space:]]+[|] 配置存在但未按预期生效或不安全'
-        assert_file_contains "$output" 'FAIL[[:space:]]+[|] BBR[[:space:]]+[|] 配置存在但未生效'
-        assert_file_contains "$output" 'FAIL[[:space:]]+[|] fq[[:space:]]+[|] 配置存在但未生效'
+        assert_file_contains "$output" 'FAIL[[:space:]]+NTP 同步[[:space:]]+未运行'
+        assert_file_contains "$output" 'FAIL[[:space:]]+主机防火墙[[:space:]]+配置文件不完整或不安全'
+        assert_file_contains "$output" 'FAIL[[:space:]]+日志限制[[:space:]]+配置存在但未按预期生效或不安全'
+        assert_file_contains "$output" 'FAIL[[:space:]]+BBR[[:space:]]+配置存在但未生效'
+        assert_file_contains "$output" 'FAIL[[:space:]]+fq[[:space:]]+配置存在但未生效'
         assert_file_not_contains "$output" '日志最大占用|单个日志最大' \
             "journald 配置损坏时不得继续显示派生值"
-        assert_eq 1 "$(grep -c '^检测结果：' "$output")" \
+        assert_eq 1 "$(grep -c '^ OK [0-9]' "$output")" \
             "损坏场景只能输出一条结果摘要"
         for status in OK INFO WARN FAIL; do
-            count="$(awk -v status="$status" '$1 == status && $2 == "|" { count++ } END { print count + 0 }' "$output")"
+            count="$(awk -v status="$status" '$1 == status && $2 !~ /^[0-9]+$/ { count++ } END { print count + 0 }' "$output")"
             assert_file_contains "$output" \
-                "^检测结果：.*${status} ${count}([ /]|$)" \
+                "^ .*${status} ${count}( |$)" \
                 "损坏场景摘要中的 $status 数量必须来自实际结果行"
         done
 
@@ -2457,14 +2437,14 @@ test_self_check_classifies_and_summarizes_results() {
         run_self_check > "$state_output" 2>&1 ||
             fail "关闭防火墙但残留损坏状态文件时仍应完成状态报告"
         assert_file_contains "$state_output" \
-            'FAIL[[:space:]]+[|] 主机防火墙[[:space:]]+[|] 未启用，但状态文件不完整或不安全'
+            'FAIL[[:space:]]+主机防火墙[[:space:]]+未启用，但状态文件不完整或不安全'
 
         state_valid=1
         printf '%s\n' 'EXTRA_TCP_PORTS=8443' 'EXTRA_UDP_PORTS=' > "$FIREWALL_STATE_FILE"
         run_self_check > "$saved_state_output" 2>&1 ||
             fail "关闭防火墙且状态文件有效时仍应完成状态报告"
         assert_file_contains "$saved_state_output" \
-            'INFO[[:space:]]+[|] 主机防火墙[[:space:]]+[|] 未启用，已保存额外端口'
+            'INFO[[:space:]]+主机防火墙[[:space:]]+未启用，已保存自定义端口'
     )
     (
         local output="$TEST_TMP/self-check-node-unavailable.out"
@@ -2534,94 +2514,58 @@ test_self_check_classifies_and_summarizes_results() {
         run_self_check > "$output" 2>&1 ||
             fail "节点监听和链接缺失时仍应完成状态报告"
         assert_file_contains "$output" \
-            'FAIL[[:space:]]+[|] VLESS Reality 节点[[:space:]]+[|] vless[.]example[.]com:20001 / TCP 未监听'
+            'FAIL[[:space:]]+VLESS Reality 节点[[:space:]]+vless[.]example[.]com:20001 / TCP 未监听'
         assert_file_contains "$output" \
-            'FAIL[[:space:]]+[|] Shadowsocks 节点[[:space:]]+[|] ss[.]example[.]com:20002 / TCP、UDP 未完整监听'
+            'FAIL[[:space:]]+Shadowsocks 节点[[:space:]]+ss[.]example[.]com:20002 / TCP、UDP 未完整监听'
         assert_file_not_contains "$output" \
             'VLESS Reality 监听|Shadowsocks 监听|VLESS Reality 地址|Shadowsocks 地址' \
             "节点监听与地址不得继续拆成重复状态行"
         assert_file_contains "$output" \
-            'OK[[:space:]]+[|] sing-box 状态[[:space:]]+[|] 配置正常 / 运行中'
+            'OK[[:space:]]+sing-box 状态[[:space:]]+配置正常 / 运行中'
         assert_file_not_contains "$output" '配置语法|服务状态' \
             "sing-box 配置与服务状态应合并显示"
         assert_file_not_contains "$output" 'VLESS Reality 解析|Shadowsocks 解析|未解析到 IP' \
             "一键检测不应显示节点域名解析结果"
         assert_empty_file "$resolver_log" "一键检测不应查询 VLESS 或 Shadowsocks 节点域名"
-        assert_file_contains "$output" 'WARN[[:space:]]+[|] 节点链接[[:space:]]+[|] 缺失或已过期'
-        assert_file_not_contains "$output" 'FAIL[[:space:]]+[|] 配置完整性'
+        assert_file_contains "$output" 'WARN[[:space:]]+节点链接[[:space:]]+缺失或已过期'
+        assert_file_not_contains "$output" 'FAIL[[:space:]]+配置完整性'
 
         mock_uri_cache_state=unsafe
         run_self_check > "$unsafe_output" 2>&1 ||
             fail "URI 缓存不安全时一键检测仍应完成状态报告"
         assert_file_contains "$unsafe_output" \
-            'FAIL[[:space:]]+[|] 节点链接[[:space:]]+[|] 文件不安全，已拒绝自动覆盖'
+            'FAIL[[:space:]]+节点链接[[:space:]]+文件不安全，已拒绝自动覆盖'
         assert_file_not_contains "$unsafe_output" \
-            'WARN[[:space:]]+[|] 节点链接|OK[[:space:]]+[|] 节点链接'
+            'WARN[[:space:]]+节点链接|OK[[:space:]]+节点链接'
 
         mock_uri_cache_state=current
         run_self_check > "$current_output" 2>&1 ||
             fail "URI 缓存正常时一键检测仍应完成状态报告"
         assert_file_contains "$current_output" \
-            'OK[[:space:]]+[|] 节点链接[[:space:]]+[|]'
+            'OK[[:space:]]+节点链接[[:space:]]+'
         assert_file_not_contains "$current_output" \
-            'WARN[[:space:]]+[|] 节点链接|FAIL[[:space:]]+[|] 节点链接'
+            'WARN[[:space:]]+节点链接|FAIL[[:space:]]+节点链接'
     )
 }
 
 test_main_menu_update_notice_spacing_and_entries() {
     (
-        local output="$TEST_TMP/main-menu-no-update.out"
-        clear() { :; }
-        singbox_summary_line() { printf '%s\n' ' sing-box：未安装'; }
-        ssh_port_summary_line() { printf '%s\n' ' SSH 端口：22'; }
+        local output="$TEST_TMP/main-menu.out"
+        singbox_installed() { return 1; }
+        ssh_port_state() { echo 22; }
         node_summary() { :; }
-        ipv4_dns_lines() { printf '%s\n' ' nameserver 1.1.1.1'; }
-        UPDATE_AVAILABLE=0
-
-        show_menu > "$output"
-        awk '
-            /^ SSH 端口：22$/ {
-                found = 1
-                getline
-                exit($0 != "----------------------------------------")
-            }
-            END { if (!found) exit 1 }
-        ' "$output" || fail "未创建节点时，SSH 端口后必须直接显示分隔线"
-        awk '
-            /提示：输入 vpsbox 打开管理面板/ {
-                found = 1
-                getline
-                exit($0 != "----------------------------------------")
-            }
-            END { if (!found) exit 1 }
-        ' "$output" || fail "没有更新提示时，提示行后必须直接显示分隔线"
-        assert_file_contains "$output" '^ [[]6[]] 第三方脚本$'
-        assert_file_not_contains "$output" '^ [[]7[]] ' \
-            "第三方脚本改为编号 6 后不得残留旧编号 7"
-    )
-    (
-        local output="$TEST_TMP/main-menu-with-update.out"
-        clear() { :; }
-        singbox_summary_line() { printf '%s\n' ' sing-box：未安装'; }
-        ssh_port_summary_line() { printf '%s\n' ' SSH 端口：22'; }
-        node_summary() { :; }
-        ipv4_dns_lines() { printf '%s\n' ' nameserver 1.1.1.1'; }
-        # shellcheck disable=SC2034 # 由 show_menu 调用的更新提示函数动态读取。
-        UPDATE_AVAILABLE=1
-        # shellcheck disable=SC2034 # 由 show_menu 调用的更新提示函数动态读取。
-        REMOTE_VERSION=v9.9.9
-
-        show_menu > "$output"
-        awk '
-            /提示：输入 vpsbox 打开管理面板/ {
-                found = 1
-                getline
-                if ($0 !~ /^ 新版本：v9[.]9[.]9/) exit 1
-                getline
-                exit($0 != "----------------------------------------")
-            }
-            END { if (!found) exit 1 }
-        ' "$output" || fail "有更新提示时，只能在提示与分隔线之间增加一行通知"
+        ipv4_dns_lines() { printf ' nameserver 1.1.1.1\n nameserver 8.8.8.8\n'; }
+        UPDATE_AVAILABLE=0 show_menu > "$output"
+        assert_file_contains "$output" "^ vpsbox $VPSBOX_VERSION +快捷命令: vpsbox$"
+        assert_file_contains "$output" '^ [[]6[]]  第三方脚本$'
+        assert_file_not_contains "$output" '^ [[]7[]]|新版本：'
+        assert_file_not_contains "$output" $'\033'
+        assert_eq 18 "$(wc -l < "$output")"
+        assert_eq $'   SSH 端口   22\n   IPv4 DNS   1.1.1.1 / 8.8.8.8\n----------------------------------------' \
+            "$(sed -n '5,7p' "$output")"
+        UPDATE_AVAILABLE=1 REMOTE_VERSION=v9.9.9 show_menu > "$output"
+        assert_eq 19 "$(wc -l < "$output")"
+        sed -n '4p' "$output" | grep -q '^ 新版本：v9[.]9[.]9' || fail '首屏必须保留更新提醒'
     )
 }
 
@@ -2712,6 +2656,41 @@ test_vpsbox_main_orchestration_and_recovery_short_circuit() {
         "节点事务恢复失败后必须立即停止启动"
 }
 
+test_menu_visibility_matches_keys() {
+    (
+        local log="$TEST_TMP/node-keys" output="$TEST_TMP/visible" a=absent b=absent
+        # 加载的 node_menu 传入两个状态变量名。
+        # shellcheck disable=SC2120
+        node_summary() { printf -v "$1" '%s' "$a"; printf -v "$2" '%s' "$b"; }
+        singbox_summary_line() { :; }
+        ip_outbound_policy_summary() { echo 默认; }
+        egress_policy_status_label() { echo 已关闭; }
+        pause() { :; }
+        run_menu_action() { echo "$1" >> "$log"; }
+        : > "$log"
+        node_menu <<< $'3\n4\n5\n0' > "$output"
+        assert_empty_file "$log" '未创建的节点不能通过隐藏编号操作'
+        assert_file_not_contains "$output" '查看节点链接|删除|重建'
+        assert_file_contains "$output" '创建 VLESS Reality（推荐）'
+        a=normal
+        node_menu <<< $'3\n5\n0' > "$output"
+        assert_eq view_node_link "$(cat "$log")"
+        assert_file_contains "$output" '重建 VLESS Reality'
+        assert_file_contains "$output" '创建 Shadowsocks'
+        assert_file_not_contains "$output" '删除 Shadowsocks'
+        b=damaged
+        node_menu <<< $'1\n2\n4\n5\n0' > "$output"
+        assert_eq $'view_node_link\ndelete_node' "$(cat "$log")"
+        assert_file_contains "$output" '清理损坏的 Shadowsocks'
+        assert_file_not_contains "$output" '删除 VLESS Reality'
+        : > "$log"
+        a=damaged
+        node_menu <<< $'4\n5\n0' > "$output"
+        assert_empty_file "$log" '两个节点均损坏时不能自动删除'
+        assert_file_not_contains "$output" '清理损坏的|查看节点链接'
+    )
+}
+
 test_menu_dispatch_and_system_status_wiring() {
     local dispatch_log="$TEST_TMP/main-menu-dispatch.log"
     local handshake_log="$TEST_TMP/main-menu-handshake.log"
@@ -2768,7 +2747,8 @@ test_menu_dispatch_and_system_status_wiring() {
     (
         clear() { :; }
         singbox_summary_line() { :; }
-        node_summary() { :; }
+        # shellcheck disable=SC2120
+        node_summary() { printf -v "$1" normal; printf -v "$2" normal; }
         pause() { :; }
         run_menu_action() { printf '%s\n' "$1" >> "$submenu_log"; }
 
@@ -2854,6 +2834,7 @@ test_menu_dispatch_and_system_status_wiring() {
         tcp_buffer_summary_state() { printf '第一档（100–300 Mbps / 最大 8 MiB）\n'; }
         ipv6_summary_state() { printf '已启用（3 个全局地址）\n'; }
         ssh_port_state() { printf '23333\n'; }
+        fail2ban_installed() { :; }
         fail2ban_service_state() { printf '运行中\n'; }
         fail2ban_sshd_state() { printf '已启用\n'; }
         ntp_sync_state() { printf '已同步\n'; }
@@ -2861,40 +2842,22 @@ test_menu_dispatch_and_system_status_wiring() {
         reboot_required_state() { printf '不需要\n'; }
 
         system_menu <<< "0" > "$system_output"
-        assert_file_contains "$system_output" 'BBR.*已开启'
-        assert_file_contains "$system_output" 'TCP 缓冲区.*第一档.*8 MiB'
-        assert_file_not_contains "$system_output" 'IPv4 优先|禁用 IPv6'
-        assert_file_contains "$system_output" 'IPv6.*已启用.*3 个全局地址'
-        assert_file_contains "$system_output" '^ SSH：端口 23333$'
-        assert_file_contains "$system_output" 'Fail2ban.*运行中.*已启用'
-        assert_file_contains "$system_output" 'NTP.*已同步'
-        assert_file_contains "$system_output" 'journald 日志限制.*已配置'
-        assert_file_contains "$system_output" '系统重启.*不需要'
-        assert_file_contains "$system_output" '^ [[]5[]] 修改 SSH 端口$'
-        assert_file_contains "$system_output" '^ [[]6[]] 安装 Fail2ban$'
-        assert_file_contains "$system_output" '^ [[]7[]] 修改 IPv4 DNS$'
-        assert_file_contains "$system_output" '^ [[]8[]] 开启 BBR [+] fq$'
-        assert_file_contains "$system_output" '^ [[]9[]] TCP 缓冲区调优$'
-        assert_file_contains "$system_output" '^ [[]10[]] 限制 journald 日志大小$'
-        assert_file_contains "$system_output" '^ [[]11[]] 查看/恢复 vpsbox 系统改动$'
-        assert_file_not_contains "$system_output" 'SSH 基础加固|查看 SSH 生效配置' \
-            "系统优化菜单不得继续显示已删除的 SSH 功能"
-        awk '
-            /^ NTP：/ { ntp = NR }
-            /^ SSH：/ { ssh = NR }
-            /^ Fail2ban：/ { fail2ban = NR }
-            /^ IPv6：/ { ipv6 = NR }
-            /^ BBR [+] fq：/ { bbr = NR }
-            /^ TCP 缓冲区：/ { tcp = NR }
-            /^ journald 日志限制：/ { journald = NR }
-            /^ 系统重启：/ { reboot = NR }
-            /^ SSH 安全$/ { ssh_menu = NR }
-            /^ 网络$/ { network_menu = NR }
-            END {
-                exit !(ntp < ssh && ssh < fail2ban && fail2ban < ipv6 && ipv6 < bbr && bbr < tcp && tcp < journald &&
-                    journald < reboot && ssh_menu < network_menu)
-            }
-        ' "$system_output" || fail "系统优化状态和功能分组顺序必须保持一致"
+        assert_eq 23 "$(wc -l < "$system_output")"
+        assert_file_contains "$system_output" 'IPv6 已启用.*3 个全局地址.*无需重启'
+        assert_file_not_contains "$system_output" 'SSH 基础加固|查看 SSH 生效配置|IPv4 优先|禁用 IPv6|SSH 防护'
+        assert_file_contains "$system_output" '^ [[]4[]]  NTP 时间同步 +已同步$'
+        assert_file_contains "$system_output" '^ [[]5[]]  修改 SSH 端口 +23333$'
+        assert_file_contains "$system_output" '^ [[]6[]]  Fail2ban +运行中$'
+        assert_file_contains "$system_output" '^ [[]7[]]  修改 IPv4 DNS$'
+        assert_file_contains "$system_output" '^ [[]8[]]  BBR [+] fq +已开启$'
+        assert_file_contains "$system_output" '^ [[]9[]]  TCP 缓冲区调优 +第一档$'
+        assert_file_contains "$system_output" '^ [[]10[]] journald 日志限制 +已配置$'
+        assert_file_contains "$system_output" '^ [[]11[]] 查看/恢复系统改动$'
+        assert_eq '1 2 3 4 5 6 7 8 9 10 11 0' "$(sed -n 's/^ \[\([0-9]*\)\].*/\1/p' "$system_output" | paste -sd' ' -)"
+        pause() { fail "DNS 返回不应要求第二次回车"; }
+        ipv4_dns_lines() { echo ' nameserver 1.1.1.1'; }
+        system_menu <<< $'7\n0\n0' > "$system_output"
+        assert_file_contains "$system_output" '系统优化 > 修改 IPv4 DNS'
     )
 }
 
@@ -3854,6 +3817,10 @@ test_openrc_service_does_not_inherit_menu_lock_fd() {
         service_start
         [ -e "/proc/$BASHPID/fd/200" ] ||
             fail "关闭子命令 FD 不得关闭父菜单自己的锁"
+        rc-service() { return 1; }
+        service_manager_is_inactive || fail '首次创建前没有 OpenRC 服务时仍应允许创建'
+        rc-service() { return 3; }
+        service_manager_is_inactive || fail 'OpenRC 停止状态不得误判为查询失败'
 
         : > "$TEST_TMP/openrc-ssh-restart.log"
         rc-service() {
@@ -4365,6 +4332,7 @@ main() {
         test_self_check_classifies_and_summarizes_results
         test_main_menu_update_notice_spacing_and_entries
         test_vpsbox_main_orchestration_and_recovery_short_circuit
+        test_menu_visibility_matches_keys
         test_menu_dispatch_and_system_status_wiring
         test_third_party_entries_keep_attribution_and_commands
         test_service_restore_checks_final_state

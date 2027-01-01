@@ -583,7 +583,7 @@ test_vless_ipv6_creation_preserves_sibling_and_requires_ipv6_tcp() {
         jq -e '(.inbounds | length) == 1 and .inbounds[0].listen == "::"' "$VLESS_CONFIG_PATH" >/dev/null
         [ ! -e "$NODE_TRANSACTION_DIR" ] || fail '成功后应提交并清理事务'
         verify_all_node_runtime
-        assert_file_contains "$TEST_TMP/ipv6-create.out" '节点地址：\[2001:db8::10\]:20002'
+        assert_file_contains "$TEST_TMP/ipv6-create.out" '地址 +\[2001:db8::10\]:20002'
         self_check_node_stack > "$CONFIG_DIR/check-ready.out"
         assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*VLESS Reality 节点.*\[2001:db8::10\]:20002 / IPv6 TCP 监听正常'
         ipv6_test_ready=0
@@ -666,7 +666,7 @@ test_ss_ipv6_rebuild_requires_ipv6_tcp_and_udp() {
         udp=ready
         create_or_rebuild_node <<< $'y\n2001:db8::10\n' > "$CONFIG_DIR/ready.out" 2>&1
         assert_eq '[2001:db8::10]:20002' "$(node_address)"
-        assert_file_contains "$CONFIG_DIR/ready.out" '节点地址：\[2001:db8::10\]:20002'
+        assert_file_contains "$CONFIG_DIR/ready.out" '地址 +\[2001:db8::10\]:20002'
         assert_file_contains "$SS_URI_FILE" '^ss://[^@]+@\[2001:db8::10\]:20002#'
         self_check_node_stack > "$CONFIG_DIR/check-ready.out"
         assert_file_contains "$CONFIG_DIR/check-ready.out" 'OK.*Shadowsocks 节点.*IPv6 TCP、UDP 监听正常'
@@ -1789,10 +1789,10 @@ test_delete_last_damaged_protocol_stops_and_disables_service() {
         [ ! -e "$VLESS_CONFIG_PATH" ] && [ ! -L "$VLESS_CONFIG_PATH" ] &&
             [ ! -e "$VLESS_STATE_FILE" ] && [ ! -L "$VLESS_STATE_FILE" ] ||
             fail "最后一个损坏节点的固定配置与状态路径都应删除"
-        assert_eq 0 "$enabled" "删除最后一个损坏节点后必须禁用开机启动"
+        assert_eq 0 "$enabled" "删除最后一个损坏节点后必须禁用开机自启动"
         assert_eq $'stop\ndisable' "$(cat "$event_log")" \
             "删除最后一个损坏节点必须停止服务并禁用自启"
-        assert_file_contains "$output" '服务已停止并禁用开机启动'
+        assert_file_contains "$output" '服务已停止并禁用开机自启动'
         assert_no_forbidden "删除最后一个损坏节点调用了兄弟节点或端口流程"
     )
 }
@@ -1815,7 +1815,7 @@ test_view_link_uses_real_files_and_skips_damaged_sibling() {
 
         assert_file_contains "$output" 'VLESS Reality 节点配置.*已跳过该节点链接' \
             "链接页面必须说明已跳过损坏兄弟节点"
-        assert_file_contains "$output" 'Shadowsocks 节点'
+        assert_file_contains "$output" '^ Shadowsocks$'
         assert_file_contains "$output" '^ ss://'
         assert_file_not_contains "$output" '^ vless://' \
             "损坏兄弟节点不得生成 VLESS 链接"
@@ -3302,7 +3302,7 @@ test_protocol_status_distinguishes_template_drift_from_damage() {
             "VLESS 自定义监听地址应标记为 deviated，而不是损坏"
         node_summary > "$output"
         assert_file_contains "$output" \
-            '状态：已创建（配置已偏离 vpsbox 管理模板）' \
+            '配置已偏离 vpsbox 管理模板' \
             "主界面必须把合法自定义 VLESS 配置显示为偏离模板"
 
         write_vless_config_fixture "$VLESS_CONFIG_PATH"
@@ -3412,22 +3412,22 @@ test_self_check_warns_for_template_drift_without_integrity_failure() {
         run_self_check > "$output" 2>&1
 
         assert_file_contains "$output" \
-            'WARN[[:space:]]+[|] Shadowsocks 模板[[:space:]]+[|] 已偏离 vpsbox 管理模板' \
+            'WARN[[:space:]]+Shadowsocks 模板[[:space:]]+已偏离 vpsbox 管理模板' \
             "偏离管理模板应明确显示 WARN"
         assert_file_contains "$output" \
-            'OK[[:space:]]+[|] Shadowsocks 节点[[:space:]]+[|] ss[.]example[.]com:20001 / TCP、UDP 监听正常' \
+            'OK[[:space:]]+Shadowsocks 节点[[:space:]]+ss[.]example[.]com:20001 / TCP、UDP 监听正常' \
             "节点地址与双协议监听状态应合并显示"
         assert_file_contains "$output" \
-            'OK[[:space:]]+[|] sing-box 状态[[:space:]]+[|] 配置正常 / 运行中' \
+            'OK[[:space:]]+sing-box 状态[[:space:]]+配置正常 / 运行中' \
             "sing-box 配置与服务状态应合并显示"
         assert_file_not_contains "$output" \
             'Shadowsocks 监听|Shadowsocks 地址|配置语法|服务状态' \
             "一键检测不得保留已合并的重复状态行"
         assert_file_not_contains "$output" \
-            'FAIL[[:space:]]+[|] Shadowsocks 模板' \
+            'FAIL[[:space:]]+Shadowsocks 模板' \
             "偏离管理模板不得被标记为 FAIL"
         assert_file_not_contains "$output" \
-            'FAIL[[:space:]]+[|] 配置完整性[[:space:]]+[|] 未通过' \
+            'FAIL[[:space:]]+配置完整性[[:space:]]+未通过' \
             "仅偏离管理模板时核心配置完整性仍应通过"
     )
 }
@@ -3729,6 +3729,38 @@ test_node_security_predicates_reject_symlinks() {
     )
 }
 
+test_missing_jq_does_not_offer_node_cleanup() {
+    (
+        local out="$TEST_TMP/no-jq.out"
+        set_node_paths "$TEST_TMP/no-jq"
+        mkdir -p "$NODE_CONFIG_DIR"
+        write_ss_config_fixture "$SS_CONFIG_PATH"
+        write_ss_state_fixture "$SS_STATE_FILE"
+        write_uri_files
+        assert_eq normal "$(protocol_node_status ss)"
+        printf '%s\n' '{"version":2,"enabled":false,"sha256":"","updated_at":0,"ip_strategy":"default"}' > "$CONFIG_DIR/vpsbox-egress.json"
+        chmod 600 "$CONFIG_DIR/vpsbox-egress.json"
+        singbox_installed() { return 1; }
+        command() { [ "$*" != '-v jq' ] && builtin command "$@"; }
+        jq() { return 127; }
+
+        node_menu <<< 0 > "$out"
+        assert_file_contains "$out" 'Shadowsocks +无法读取（缺少 jq）'
+        assert_file_not_contains "$out" '损坏|清理|重建|删除|创建'
+        self_check_node_stack > "$out"
+        assert_file_contains "$out" '配置完整性.*无法检测（缺少 jq）'
+        assert_file_contains "$out" '回国流量限制.*无法检测（缺少 jq）'
+        assert_file_contains "$out" 'IP 出站策略.*无法检测（缺少 jq）'
+        assert_file_not_contains "$out" '已过期|配置损坏|未创建'
+
+        set_node_paths "$TEST_TMP/no-jq-empty"
+        node_menu <<< 0 > "$out"
+        assert_file_contains "$out" '创建 VLESS Reality'
+        assert_file_contains "$out" '创建 Shadowsocks'
+        assert_file_not_contains "$out" '缺少 jq|损坏|无法读取'
+    )
+}
+
 test_self_check_keeps_valid_sibling_visible() {
     (
         local summary_output="$TEST_TMP/node-summary-sibling.out"
@@ -3747,10 +3779,10 @@ test_self_check_keeps_valid_sibling_visible() {
 
         run_self_check > "$TEST_TMP/self-check-sibling.out" 2>&1
 
-        assert_eq 1 "$(grep -Ec 'FAIL[[:space:]]+[|] 配置完整性[[:space:]]+[|] 未通过' "$TEST_TMP/self-check-sibling.out")" \
+        assert_eq 1 "$(grep -Ec 'FAIL[[:space:]]+配置完整性[[:space:]]+未通过' "$TEST_TMP/self-check-sibling.out")" \
             "残缺节点只能产生一条配置完整性失败"
         assert_file_contains "$TEST_TMP/self-check-sibling.out" \
-            'FAIL[[:space:]]+[|] Shadowsocks 节点[[:space:]]+[|] ss[.]example[.]com:20001 / TCP、UDP 未完整监听' \
+            'FAIL[[:space:]]+Shadowsocks 节点[[:space:]]+ss[.]example[.]com:20001 / TCP、UDP 未完整监听' \
             "健康兄弟节点应保留独立的监听结果"
         assert_file_not_contains "$TEST_TMP/self-check-sibling.out" \
             'Shadowsocks 监听|Shadowsocks 地址' \
@@ -3762,15 +3794,9 @@ test_self_check_keeps_valid_sibling_visible() {
             "已有完整性失败时不得重复报告配置语法失败"
 
         node_summary > "$summary_output"
-        awk '
-            /VLESS Reality 节点/ { section = "vless"; next }
-            /Shadowsocks 节点/ { section = "ss"; next }
-            section == "vless" && /状态：损坏，请进入节点管理检查/ { vless_damaged = 1 }
-            section == "ss" && /状态：已创建/ { ss_created = 1 }
-            section == "ss" && /名称：ss-node/ { ss_name = 1 }
-            END { exit(vless_damaged && ss_created && ss_name ? 0 : 1) }
-        ' "$summary_output" ||
-            fail "主界面必须分别显示损坏的 VLESS 与有效的 Shadowsocks"
+        assert_file_contains "$summary_output" 'VLESS Reality +配置损坏'
+        assert_file_contains "$summary_output" 'Shadowsocks +ss-node'
+        assert_file_contains "$summary_output" 'ss.example.com:20001'
         assert_file_not_contains "$summary_output" '^ 节点状态：异常' \
             "一个受管协议损坏时不得遮住另一个有效协议"
 
@@ -3779,7 +3805,7 @@ test_self_check_keeps_valid_sibling_visible() {
         node_summary > "$summary_output"
         assert_file_contains "$summary_output" '^ 节点状态：异常' \
             "未知配置会参与 sing-box 目录加载，主界面必须整体告警"
-        assert_file_not_contains "$summary_output" 'Shadowsocks 节点|VLESS Reality 节点' \
+        assert_file_not_contains "$summary_output" 'Shadowsocks|VLESS Reality' \
             "存在未知配置时不得把局部状态误报为完整视图"
     )
 }
@@ -3913,6 +3939,7 @@ main() {
         test_last_uri_delete_failure_is_not_masked
         test_insecure_node_permissions_are_rejected
         test_node_security_predicates_reject_symlinks
+        test_missing_jq_does_not_offer_node_cleanup
         test_self_check_keeps_valid_sibling_visible
     )
 

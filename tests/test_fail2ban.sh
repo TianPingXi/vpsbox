@@ -951,8 +951,8 @@ test_fail2ban_health_requires_canonical_current_config() {
         if fail2ban_sshd_configuration_healthy; then
             fail "无法读取运行态端口时不得识别为健康"
         fi
-        assert_eq "端口未同步" "$(fail2ban_sshd_state)" \
-            "无法读取运行态端口时应显示端口未同步"
+        assert_eq "无法确认" "$(fail2ban_sshd_state)" \
+            "读取失败不能断言端口不一致"
         MOCK_ACTION_PORT_QUERY_FAIL=0
         MOCK_ACTION_NAME="iptables-multiport"
         MOCK_ACTIONBAN="/usr/sbin/iptables -w -I f2b-sshd 1 -s <ip> -j REJECT"
@@ -1054,16 +1054,88 @@ test_install_fail2ban_records_service_state_before_mutation() {
     )
 }
 
+test_fail2ban_summary_distinguishes_inactive_and_unknown() {
+    (
+        local service_rc=3 jail_list=""
+        fail2ban_installed() { :; }
+        is_systemd() { :; }
+        systemctl() {
+            case "$service_rc" in 0) echo active ;; 3) echo inactive ;; esac
+            return "$service_rc"
+        }
+        fail2ban-client() {
+            [ "$*" = status ] && [ -n "$jail_list" ] || return 1
+            printf 'Jail list: %s\n' "$jail_list"
+        }
+        assert_eq 未运行 "$(fail2ban_summary_state)"
+        service_rc=1
+        assert_eq 无法确认 "$(fail2ban_summary_state)"
+        service_rc=0
+        assert_eq 无法确认 "$(fail2ban_summary_state)"
+        jail_list='nginx, sshd'
+        assert_eq 无法确认 "$(fail2ban_summary_state)"
+        jail_list=nginx
+        assert_eq 'SSH 防护未启用' "$(fail2ban_summary_state)"
+    )
+}
+
 test_fail2ban_service_state_does_not_require_client_binary() {
     (
         fail2ban_installed() { return 1; }
         is_systemd() { return 0; }
         systemctl() {
-            [ "${1:-}" = is-active ] && [ "${3:-}" = fail2ban ]
+            [ "$*" = 'is-active fail2ban' ] && echo active
         }
 
         assert_eq "运行中" "$(fail2ban_service_state)" \
             "fail2ban-client 缺失时仍应按服务管理器记录真实运行状态"
+    )
+}
+
+test_fail2ban_unsafe_baseline_and_rollback_checks() {
+    (
+        local log="$TEST_TMP/unknown-fail2ban" fault=active
+        : > "$log"
+        fail2ban_installed() { [ "$fault" != missing ]; }
+        fail2ban_prior_change_state() { echo none; }
+        fail2ban_sshd_configuration_healthy() { return 1; }
+        ensure_fail2ban_nftables_dependency() { :; }
+        is_systemd() { :; }
+        systemctl() {
+            case "$1:$fault" in
+                is-active:missing) echo inactive; return 4 ;;
+                is-enabled:missing) echo not-found; return 4 ;;
+                is-active:active|is-enabled:enabled) return 1 ;;
+                is-active:starting) echo activating; return 3 ;;
+                is-active:stopped) echo inactive; return 3 ;;
+                is-active:*) echo active ;;
+                is-enabled:*) echo enabled ;;
+                stop:*|restart:*) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        ensure_change_store() { echo write >> "$log"; return 1; }
+        manifest_set_once() { echo write >> "$log"; return 1; }
+        create_ssh_restore_snapshot() { echo snapshot >> "$log"; return 1; }
+        for fault in active starting enabled; do
+            if prepare_fail2ban_install_change 2>/dev/null; then fail '无法读取基线时不应准备安装'; fi
+            if sync_fail2ban_sshd_port 2>/dev/null; then fail '无法读取基线时不应同步'; fi
+            if [ "$fault" != enabled ] && begin_ssh_runtime_transaction 22 2>/dev/null; then
+                fail '无法读取 Fail2ban 运行状态时不应进入 SSH 事务'
+            fi
+        done
+        assert_empty_file "$log" '状态不明时不得创建快照或写入基线'
+        restore_fail2ban_sshd_config_file() { :; }
+        fail2ban-client() { :; }
+        fault=active
+        if restore_fail2ban_runtime_after_sync 0 2>/dev/null; then fail '未知不能视为停止'; fi
+        if restore_fail2ban_sshd_sync_state '' 0 2>/dev/null; then fail '停止后必须回读'; fi
+        fault=stopped
+        if restore_fail2ban_sshd_sync_state '' 1; then fail '重启后已退出不能视为恢复成功'; fi
+        restore_fail2ban_sshd_sync_state '' 0
+        fault=missing
+        assert_eq 0 "$(fail2ban_running_flag)"
+        assert_eq disabled "$(fail2ban_enabled_state)"
     )
 }
 
@@ -1282,6 +1354,8 @@ main() {
         test_installed_fail2ban_repairs_without_package_manager
         test_install_fail2ban_records_service_state_before_mutation
         test_fail2ban_service_state_does_not_require_client_binary
+        test_fail2ban_summary_distinguishes_inactive_and_unknown
+        test_fail2ban_unsafe_baseline_and_rollback_checks
         test_install_fail2ban_first_install_records_baseline_before_package_mutation
         test_install_fail2ban_failure_keeps_pending_baseline
         test_fail2ban_backup_rotation_keeps_five

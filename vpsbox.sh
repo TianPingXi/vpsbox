@@ -227,14 +227,87 @@ FW_ALLOWED_UDP=""
 # ==============================================================================
 # 1. 核心运行时：输出、输入、超时、进程、清理与实例锁
 # ==============================================================================
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
+# 仅在实际写入终端时着色，管道、日志和命令替换中保持纯文本。
+ui_text() {
+    local color="$1" text="$2"
+    if [[ -n "$color" && -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+        printf '\033[%sm%s\033[0m' "$color" "$text"
+    else
+        printf '%s' "$text"
+    fi
+}
+
+ui_rule() {
+    local line='----------------------------------------'
+    ui_text 90 "${1:-$line}"
+    printf '\n'
+}
+
+ui_edge() { ui_rule '========================================'; }
+
+ui_clear() {
+    if [[ -t 1 && "${TERM:-}" != dumb ]]; then
+        clear 2>/dev/null || true
+    fi
+}
+
+ui_title() {
+    ui_edge
+    ui_text '1;36' " $1"
+    printf '\n'
+    ui_edge
+}
+
+ui_status() {
+    local color
+    case "$1" in
+        *异常*|*损坏*|*失败*) color=31 ;;
+        *无法*|*未知*|*未同步*|*未运行*|*未完成*|*偏离*|*未生效*|*未开启*|*不完整*|SSH\ 防护未启用|需要重启) color=33 ;;
+        未*|不支持*|无记录|已关闭|-) color=90 ;;
+        *) color=32 ;;
+    esac
+    ui_text "$color" "${2:-$1}"
+}
+
+ui_item() {
+    local key="$1" label="$2" value="${3:-}" color="${4:-}"
+    case "$label" in
+        删除*|清理损坏*|清空*|移除*|停用*|卸载*|一键\ VPS\ 系统重装*) color=31 ;;
+    esac
+    printf ' '
+    ui_text 36 "[$key]"
+    printf '%*s' "$((3 - ${#key}))" ''
+    if [ -n "$value" ]; then
+        pad_right_display "$label" 18
+        printf ' '
+        ui_status "$value"
+    else
+        ui_text "$color" "$label"
+    fi
+    printf '\n'
+}
+
+ui_back() {
+    ui_rule
+    ui_item 0 返回
+    ui_edge
+}
+
+ui_read() {
+    if [ -t 0 ]; then
+        ui_text 36 "${2:-请选择: }" >&2
+    fi
+    read -r "$1"
+}
+
+info() { ui_text 36 '[INFO]'; printf ' %s\n' "$*"; }
+warn() { ui_text 33 '[WARN]'; printf ' %s\n' "$*"; }
+err()  { { ui_text 31 '[ERR]'; printf ' %s\n' "$*"; } >&2; }
 
 confirm_default_yes() {
     local prompt="$1" answer
     while true; do
-        read -r -p "$prompt [Y/n]: " answer || return 1
+        ui_read answer "$prompt [Y/n]: " || return 1
         case "$answer" in
             ""|Y|y) return 0 ;;
             N|n) return 1 ;;
@@ -246,7 +319,7 @@ confirm_default_yes() {
 confirm_default_no() {
     local prompt="$1" answer
     while true; do
-        read -r -p "$prompt [y/N]: " answer || return 1
+        ui_read answer "$prompt [y/N]: " || return 1
         case "$answer" in
             Y|y) return 0 ;;
             ""|N|n) return 1 ;;
@@ -465,7 +538,7 @@ yum_bounded() {
 
 pause() {
     echo ""
-    read -r -p "按回车返回当前菜单..." _ || exit 0
+    ui_read _ "按回车返回..." || exit 0
 }
 
 run_menu_action() {
@@ -1206,6 +1279,67 @@ is_systemd() {
     command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
 }
 
+# 状态快照必须区分停用、尚未安装和查询失败。Debian 13 上缺失的 unit
+# 分别返回 inactive / not-found 和退出码 4，不能仅凭非零退出码判断。
+systemd_active_state() {
+    local probe rc=0
+    probe="$(systemctl is-active "$1" 2>/dev/null)" || rc=$?
+    case "$rc:$probe" in
+        0:active|0:reloading) echo active ;;
+        3:inactive|3:failed) echo inactive ;;
+        4:inactive|4:unknown) echo absent ;;
+        *) return 1 ;;
+    esac
+}
+
+systemd_enabled_state() {
+    local probe rc=0
+    probe="$(systemctl is-enabled "$1" 2>/dev/null)" || rc=$?
+    case "$rc:$probe" in
+        0:enabled|0:enabled-runtime|0:linked|0:linked-runtime|0:alias) echo enabled ;;
+        1:disabled|1:masked|1:masked-runtime|0:static|0:indirect|0:generated|0:transient) echo disabled ;;
+        4:not-found) echo absent ;;
+        1:|1:not-found)
+            # 旧版 systemctl 可能不输出 not-found，需用单元列表确认确实没有安装。
+            systemd_unit_exists "$1.service" && return 1
+            [ "$?" = 1 ] || return 1
+            echo absent
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+systemd_unit_exists() {
+    local unit="$1" units rc=0
+    units="$(LC_ALL=C systemctl list-unit-files "$unit" 2>/dev/null)" || rc=$?
+    if [ "$rc" = 0 ] && grep -q "^${unit//./\\.}[[:space:]]" <<< "$units"; then
+        return 0
+    fi
+    # Debian 13 的空结果返回 1，旧版也可能返回 0。空输出或报错不能证明不存在。
+    if (( rc <= 1 )) && grep -qx '0 unit files listed\.' <<< "$units"; then
+        return 1
+    fi
+    return 2
+}
+
+read_systemd_unit_state() {
+    local unit="$1" enabled_value active_value
+    enabled_value="$(systemd_enabled_state "$unit")" || enabled_value=""
+    active_value="$(systemd_active_state "$unit")" || active_value=""
+    case "$enabled_value:$active_value" in
+        enabled:active|enabled:inactive|disabled:active|disabled:inactive) ;;
+        *) err "无法确认 $unit 的运行或开机自启动状态。"; return 1 ;;
+    esac
+    printf -v "$2" '%s' "$enabled_value"
+    printf -v "$3" '%s' "$active_value"
+}
+
+systemd_unit_state_matches() {
+    local observed_enabled observed_active
+    read_systemd_unit_state "$1" observed_enabled observed_active || return 1
+    [ "$observed_enabled:$observed_active" = "$2:$3" ]
+}
+
 ensure_public_config_dir() {
     local dir="$1" managed_file="${2:-}" mode owner group
 
@@ -1692,36 +1826,41 @@ check_singbox_latest_version() {
 }
 
 singbox_version_advice() {
-    local force="${1:-0}" installed relation stamp
-
+    local force="${1:-0}" installed relation stamp hint=""
     check_singbox_latest_version "$force"
     SINGBOX_NOTICE_LEVEL=INFO
-    SINGBOX_NOTICE="受管：v$SINGBOX_RELEASE_VERSION"
+    SINGBOX_NOTICE="受管版本   v$SINGBOX_RELEASE_VERSION"
     installed="$(singbox_version 2>/dev/null || true)"
     if relation="$(version_relation "$SINGBOX_RELEASE_VERSION" "$installed")" && [ "$relation" = newer ]; then
         SINGBOX_NOTICE_LEVEL=WARN
-        SINGBOX_NOTICE+="；可通过菜单更新至受管版本"
+        hint+=$'\n可通过菜单更新至受管版本'
     fi
     case "$SINGBOX_LATEST_STATUS" in
         current|stale)
             stamp="$(date -u -d "@$SINGBOX_LATEST_CHECKED" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || printf '%s' "$SINGBOX_LATEST_CHECKED")"
-            SINGBOX_NOTICE+="；上游稳定版：v$SINGBOX_LATEST_VERSION（检查时间：$stamp）"
+            SINGBOX_NOTICE+=$'\n'"上游版本   v$SINGBOX_LATEST_VERSION"$'\n'"检查时间   $stamp"
             if version_is_newer "$SINGBOX_LATEST_VERSION" "$SINGBOX_RELEASE_VERSION"; then
-                # 上游新版本尚不能通过菜单安装，仅补充说明，保留已有告警级别。
-                SINGBOX_NOTICE+="；尚未纳入本版受管范围"
+                hint+=$'\n上游新版本尚未纳入受管范围'
             fi
             if [ "$SINGBOX_LATEST_STATUS" = stale ]; then
                 SINGBOX_NOTICE_LEVEL=WARN
-                SINGBOX_NOTICE+="；最近一次查询失败，以上为旧缓存"
+                hint+=$'\n最近一次查询失败，以上为旧缓存'
             fi
             ;;
-        *) SINGBOX_NOTICE_LEVEL=WARN; SINGBOX_NOTICE+="；上游稳定版：无法确认（查询失败或缺少工具）" ;;
+        *) SINGBOX_NOTICE_LEVEL=WARN; SINGBOX_NOTICE+=$'\n上游版本   无法确认（查询失败或缺少工具）' ;;
     esac
+    SINGBOX_NOTICE+="$hint"
 }
 
 show_singbox_version_advice() {
+    local line
     singbox_version_advice "${1:-0}"
-    printf '%s\n' "$SINGBOX_NOTICE"
+    while IFS= read -r line; do
+        case "$line" in
+            *无法确认*|*旧缓存*|可通过*) ui_text 33 " $line"; printf '\n' ;;
+            *) printf ' %s\n' "$line" ;;
+        esac
+    done <<< "$SINGBOX_NOTICE"
 }
 
 singbox_release_package_arch() {
@@ -2577,7 +2716,9 @@ service_enable() {
 
 service_is_enabled() {
     if is_systemd; then
-        systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null
+        local unit_state
+        unit_state="$(systemd_enabled_state "$SERVICE_NAME")" || return 2
+        [ "$unit_state" = enabled ]
     elif [ "$OS" = "alpine" ]; then
         [ -e "/etc/runlevels/default/$SERVICE_NAME" ] || [ -L "/etc/runlevels/default/$SERVICE_NAME" ]
     else
@@ -2598,12 +2739,40 @@ service_disable() {
 
 service_manager_is_active() {
     if is_systemd; then
-        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
+        local unit_state
+        unit_state="$(systemd_active_state "$SERVICE_NAME")" || return 2
+        [ "$unit_state" = active ]
     elif [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
-        run_openrc_service "$SERVICE_NAME" status >/dev/null 2>&1
+        # 保留 OpenRC 原有的运行判断，首次安装前服务不存在也会返回非零。
+        run_openrc_service "$SERVICE_NAME" status >/dev/null 2>&1 || return 1
     else
         return 1
     fi
+}
+
+# 只有明确的否定（返回 1）才可用于停服验收或写入恢复基线。
+service_manager_is_inactive() {
+    local rc=0
+    service_manager_is_active || rc=$?
+    [ "$rc" = 1 ]
+}
+
+service_is_disabled() {
+    local rc=0
+    service_is_enabled || rc=$?
+    [ "$rc" = 1 ]
+}
+
+singbox_service_snapshot() {
+    local active_rc=0 enabled_rc=0
+    service_manager_is_active || active_rc=$?
+    service_is_enabled || enabled_rc=$?
+    if (( active_rc > 1 || enabled_rc > 1 )); then
+        err "无法确认 sing-box 服务运行或开机自启动状态，已取消修改。"
+        return 1
+    fi
+    printf -v "$1" '%s' "$((1 - active_rc))"
+    printf -v "$2" '%s' "$((1 - enabled_rc))"
 }
 
 service_is_running() {
@@ -2615,6 +2784,8 @@ service_status_short() {
         echo "未运行"
     elif service_is_running; then
         echo "运行中"
+    elif [ "$?" = 2 ]; then
+        echo "未知"
     elif is_systemd || { [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; }; then
         echo "未运行"
     else
@@ -2678,7 +2849,7 @@ restart_singbox_cleanly() {
         err "旧 sing-box 进程无法停止，已拒绝启动新实例。"
         return 1
     }
-    if service_manager_is_active; then
+    if ! service_manager_is_inactive; then
         err "服务管理器未能停止旧 sing-box，已拒绝启动新实例。"
         return 1
     fi
@@ -2692,10 +2863,8 @@ restore_singbox_service_enabled() {
         service_enable || return 1
         service_is_enabled || return 1
     else
-        if ! service_disable && service_is_enabled; then
-            return 1
-        fi
-        service_is_enabled && return 1
+        service_disable || true
+        service_is_disabled || return 1
     fi
     return 0
 }
@@ -2705,11 +2874,11 @@ restore_singbox_service_runtime() {
     if [ "$was_active" = "1" ]; then
         restart_singbox_cleanly "$require_vpsbox_process"
     else
-        if ! service_stop && service_manager_is_active; then
+        if ! service_stop && ! service_manager_is_inactive; then
             return 1
         fi
         stop_singbox_config_processes || return 1
-        ! service_manager_is_active && [ -z "$(singbox_config_pids)" ]
+        service_manager_is_inactive && [ -z "$(singbox_config_pids)" ]
     fi
 }
 
@@ -2978,22 +3147,24 @@ show_ports_security_group() {
     fi
     rm -f -- "$public_file" "$local_file" "$suggest_file" || return 1
 
-    cat <<EOF
-========================================
- 端口与安全组建议
-========================================
-公网地址或通配地址监听：
-${public_rows:-无}
-
-本机、非公网监听及系统端口：
-${local_rows:-无}
-
-入站候选端口（仅按需放行，核对服务和来源地址）：
-${suggestions:-无}
-
-本机监听不能证明公网可达，也不能推断出站需求。
-========================================
-EOF
+    local tcp="" udp=""
+    while read -r protocol port; do
+        case "$protocol" in
+            TCP) tcp+="${tcp:+,}$port" ;;
+            UDP) udp+="${udp:+,}$port" ;;
+        esac
+    done <<< "$suggestions"
+    ui_title 端口与安全组建议
+    echo ' 公网监听'
+    ui_rule
+    printf '%s\n' "${public_rows:-无}"
+    ui_rule
+    echo ' 本机及非公网监听'
+    ui_rule
+    printf '%s\n' "${local_rows:-无}"
+    ui_rule
+    printf ' 入站候选端口\n TCP: %s\n UDP: %s\n\n' "${tcp:--}" "${udp:--}"
+    echo ' 本机监听不能证明公网可达。'
 }
 
 # ------------------------------------------------------------------------------
@@ -3300,7 +3471,7 @@ validate_protocol_node_core() {
     [ -n "$state" ] || state="$(node_state_path "$protocol")" || return 2
     case "$protocol" in
         ss) expected=shadowsocks ;;
-        vless) expected=vless-reality ;;
+        vless) expected='vless-reality' ;;
         *) return 2 ;;
     esac
     node_file_is_secure "$state" || return 1
@@ -3332,6 +3503,8 @@ protocol_node_status() {
         printf '%s\n' absent
         return 0
     fi
+    # 空机仍可进入创建流程自动补齐依赖。已有节点缺少校验工具时不能引导清理。
+    command -v jq >/dev/null 2>&1 || return 1
     if [ ! -f "$config" ] || [ -L "$config" ] ||
         [ ! -f "$state" ] || [ -L "$state" ] ||
         ! validate_protocol_node_core "$protocol" "$config" "$state"; then
@@ -3355,7 +3528,7 @@ load_protocol_state() {
     state="$(node_state_path "$protocol")" || return 2
     case "$protocol" in
         ss) expected=shadowsocks ;;
-        vless) expected=vless-reality ;;
+        vless) expected='vless-reality' ;;
         *) return 2 ;;
     esac
     protocol_node_exists "$protocol" || return 1
@@ -3461,6 +3634,8 @@ node_uri_cache_matches_nodes() {
 node_uri_cache_status() {
     if ! node_uri_cache_paths_secure; then
         printf '%s\n' unsafe
+    elif node_core_artifacts_present && ! command -v jq >/dev/null 2>&1; then
+        return 1
     elif node_uri_cache_matches_nodes; then
         printf '%s\n' current
     else
@@ -3765,7 +3940,7 @@ prompt_node_host() {
     [[ "$result_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
 
     while true; do
-        read -r -p "$prompt" input_host || return 1
+        ui_read input_host "$prompt" || return 1
         host="$(normalize_host "$input_host")"
         used_detected_ipv4=0
         delayed_host_adopted=0
@@ -4464,6 +4639,9 @@ apply_egress_policy() {
                 err "当前 sing-box 服务未运行受管节点，已取消出站策略修改。"
                 return 1
             }
+        elif [ "$?" != 1 ]; then
+            err "无法确认 sing-box 运行状态，已取消出站策略修改。"
+            return 1
         elif [ -n "$(singbox_config_pids)" ]; then
             err "服务管理器与 sing-box 进程状态不一致，请先处理残留进程。"; return 1
         fi
@@ -4505,6 +4683,7 @@ egress_policy_summary() {
         [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ] && [ ! -L "$NODE_CONFIG_DIR/30-egress-policy.json" ]; then
         printf '已关闭（默认）\n'; return 0
     fi
+    command -v jq >/dev/null 2>&1 || { printf '无法检测（缺少 jq）\n'; return 1; }
     data="$(read_egress_policy_state)" || { printf '异常（出站策略状态无效）\n'; return 1; }
     enabled="$(jq -r .enabled <<< "$data")"; digest="$(jq -r .sha256 <<< "$data")"
     if [ "$enabled" = true ] && [ -n "$digest" ] && ! egress_rule_path_safe "$(egress_policy_rule_path "$digest")"; then
@@ -4520,6 +4699,7 @@ egress_policy_summary() {
         }
         printf '已开启（待创建节点生效）'
     elif service_is_running; then printf '已开启';
+    elif [ "$?" = 2 ]; then printf '已开启（服务状态无法确认）';
     else printf '已开启（服务未运行）'; fi
     if [ "$(jq -r .version <<< "$data")" = 1 ]; then
         printf '；旧版仅 IP（更新 CN 规则后加入官方域名）'
@@ -4545,9 +4725,9 @@ egress_policy_status_label() {
 ip_outbound_strategy_label() {
     case "$1" in
         default) printf '默认\n' ;;
-        prefer_ipv4) printf 'IPV4优先\n' ;;
-        prefer_ipv6) printf 'IPV6优先\n' ;;
-        ipv4_only) printf '仅IPV4\n' ;;
+        prefer_ipv4) printf 'IPv4 优先\n' ;;
+        prefer_ipv6) printf 'IPv6 优先\n' ;;
+        ipv4_only) printf '仅 IPv4\n' ;;
         *) return 1 ;;
     esac
 }
@@ -4558,6 +4738,7 @@ ip_outbound_policy_summary() {
         [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ] && [ ! -L "$NODE_CONFIG_DIR/30-egress-policy.json" ]; then
         ip_outbound_strategy_label default; return 0
     fi
+    command -v jq >/dev/null 2>&1 || { printf '无法检测（缺少 jq）\n'; return 1; }
     if ! data="$(read_egress_policy_state)" || ! validate_egress_policy; then
         printf '异常\n'; return 1
     fi
@@ -4567,25 +4748,27 @@ ip_outbound_policy_summary() {
 }
 
 ip_outbound_policy_menu() {
-    local opt strategy
+    local opt strategy current label key
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- IP 出站策略
-========================================
- 当前策略：$(ip_outbound_policy_summary || true)
- 作用范围：所有 sing-box 节点
-
- [1] 默认
- [2] IPV4优先
- [3] IPV6优先
- [4] 仅IPV4
-
- [0] 返回上级
-========================================
-EOF
-        read -r -p '请选择 [0-4]：' opt || return 0
+        ui_clear
+        ui_title '节点管理 > IP 出站策略'
+        current="$(ip_outbound_policy_summary || true)"
+        printf ' 当前策略   '
+        ui_status "$current"
+        printf '\n'
+        ui_rule
+        key=1
+        for strategy in default prefer_ipv4 prefer_ipv6 ipv4_only; do
+            label="$(ip_outbound_strategy_label "$strategy")"
+            if [ "$label" = "$current" ]; then
+                ui_item "$key" "$label" '' 32
+            else
+                ui_item "$key" "$label"
+            fi
+            key=$((key + 1))
+        done
+        ui_back
+        ui_read opt || return 0
         case "$opt" in
             1) strategy=default ;;
             2) strategy=prefer_ipv4 ;;
@@ -4602,24 +4785,26 @@ EOF
 }
 
 egress_policy_menu() {
-    local opt action
+    local opt action current
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 回国流量限制
-========================================
- 当前状态：$(egress_policy_status_label || true)
- 作用范围：所有 sing-box 节点
-
- [1] 开启
- [2] 关闭
- [3] 更新 CN 规则
-
- [0] 返回上级
-========================================
-EOF
-        read -r -p '请选择 [0-3]：' opt || return 0
+        ui_clear
+        ui_title '节点管理 > 回国流量限制'
+        current="$(egress_policy_status_label || true)"
+        printf ' '
+        case "$current" in
+            已开启) ui_text 32 '●' ;;
+            已关闭) ui_text 90 '○' ;;
+            *) ui_text 31 '!' ;;
+        esac
+        printf ' 当前状态   '
+        ui_status "$current"
+        printf '\n'
+        ui_rule
+        ui_item 1 开启限制
+        ui_item 2 关闭限制
+        ui_item 3 '更新 CN 规则'
+        ui_back
+        ui_read opt || return 0
         case "$opt" in 1) action=on ;; 2) action=off ;; 3) action=update ;; 0) return 0 ;; *) continue ;; esac
         warn "正在运行的节点将重启以应用策略，已有连接可能中断；停止的服务保持停止。"
         confirm_default_yes '确认应用？' || continue
@@ -4692,16 +4877,10 @@ backup_node_files() {
 
     # 事务恢复的是服务管理器原本的 active 状态。精确匹配 `run -C vpsbox.d`
     # 只用于 vpsbox 节点运行验证，不能把 active 的自定义或旧布局服务记成未运行。
-    if service_manager_is_active; then
-        printf '1\n' > "$backup_dir/service-running" || return 1
-    else
-        printf '0\n' > "$backup_dir/service-running" || return 1
-    fi
-    if service_is_enabled; then
-        printf '1\n' > "$backup_dir/service-enabled" || return 1
-    else
-        printf '0\n' > "$backup_dir/service-enabled" || return 1
-    fi
+    local running_before enabled_before
+    singbox_service_snapshot running_before enabled_before || return 1
+    printf '%s\n' "$running_before" > "$backup_dir/service-running" || return 1
+    printf '%s\n' "$enabled_before" > "$backup_dir/service-enabled" || return 1
     chown root:root "$backup_dir/service-running" "$backup_dir/service-enabled" "$manifest" ||
         return 1
     chmod 600 "$backup_dir/service-running" "$backup_dir/service-enabled" "$manifest" ||
@@ -5131,7 +5310,7 @@ mark_node_transaction_mutated() {
     # 仍用原有标记表示首次修改。中断后只撤销本次新增的端口，避免误删原先已有的放行。
     case "$scope" in
         ports)
-            # 未提交的额外端口可能已经写入磁盘，不能将它们算作节点切换前已有的放行。
+            # 未提交的自定义端口可能已经写入磁盘，不能将它们算作节点切换前已有的放行。
             firewall_recover_before_sync || return 1
             if [ -f "$FIREWALL_CONFIG" ]; then
                 old_tcp="$(firewall_config_direct_ports "$FIREWALL_CONFIG" tcp)" || return 1
@@ -5385,7 +5564,7 @@ restore_node_files() {
     warn "操作未完成，正在恢复操作前的节点配置..."
     service_stop 2>/dev/null || true
     stop_singbox_config_processes 2>/dev/null || true
-    if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
+    if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ]; then
         err "sing-box 服务或残留进程未能停止，已拒绝覆盖节点文件。"
         err "事务备份已保留：$backup_dir"
         return 1
@@ -5520,10 +5699,10 @@ rollback_active_node_transaction() {
     elif [ -n "${ACTIVE_FIREWALL_TRANSITION_DIR:-}" ] &&
         declare -F firewall_abort_port_transition >/dev/null 2>&1; then
         firewall_abort_port_transition || {
-            warn "节点已恢复，但主机防火墙临时规则未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
+            warn "节点已恢复，但主机防火墙临时规则未能同步。请进入 [4] 主机防火墙，选择 [1] 启用/刷新防火墙。"
         }
     elif ! restore_node_firewall_ports; then
-        warn "节点已恢复，但主机防火墙端口未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
+        warn "节点已恢复，但主机防火墙端口未能同步。请进入 [4] 主机防火墙，选择 [1] 启用/刷新防火墙。"
     fi
     ACTIVE_NODE_BACKUP=""
     ACTIVE_NODE_TRANSACTION_MUTATED=0
@@ -5586,7 +5765,7 @@ recover_pending_node_transaction() {
         return 1
     fi
     if ! restore_node_firewall_ports; then
-        warn "节点配置与服务状态已恢复，但主机防火墙端口未能同步；请进入 [4] 主机防火墙执行一键开启/更新。"
+        warn "节点配置与服务状态已恢复，但主机防火墙端口未能同步。请进入 [4] 主机防火墙，选择 [1] 启用/刷新防火墙。"
     fi
     ACTIVE_NODE_BACKUP=""
     ACTIVE_NODE_TRANSACTION_MUTATED=0
@@ -6472,9 +6651,14 @@ singbox_service_definition_is_current() {
 }
 
 confirm_singbox_service_change() {
-    local unit answer
+    local unit answer rc=0
     # 磁盘上有受管节点不代表当前服务使用它们。停服时也要保护本地覆盖的 unit。
-    if ! service_manager_is_active || service_is_running; then
+    service_manager_is_active || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        err "无法确认 sing-box 服务是否运行，已取消操作。"
+        return 1
+    fi
+    if [ "$rc" = 1 ] || service_is_running; then
         [ "$(singbox_update_service_manager)" = systemd ] || return 0
         unit="$(singbox_update_service_path systemd-local)" || return 1
         [ -f "$unit" ] || return 0
@@ -6807,6 +6991,7 @@ create_or_rebuild_node() {
     ensure_node_dependencies || return 1
     require_valid_node_state_if_present || return 1
     if protocol_visible_exists ss; then
+        ui_title '节点管理 > 重建 Shadowsocks'
         load_protocol_state ss || return 1
         existing_port="$PORT"
         existing_protocols=both
@@ -6816,6 +7001,8 @@ create_or_rebuild_node() {
             return 1
         fi
         [[ "$confirm" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    else
+        ui_title '节点管理 > 创建 Shadowsocks'
     fi
 
     sibling_ports="$(configured_node_ports_csv ss)" || {
@@ -6836,15 +7023,9 @@ create_or_rebuild_node() {
     fi
     info "节点端口：$port"
 
-    cat <<EOF
-----------------------------------------
- 请确认节点信息
- 协议：Shadowsocks
- 连接地址：$domain
- 连接端口：$port
- 节点名称：$name
-----------------------------------------
-EOF
+    ui_title '确认节点信息'
+    printf ' 协议     %s\n 名称     %s\n 地址     %s\n 端口     %s\n' 'Shadowsocks' "$name" "$domain" "$port"
+    ui_rule
     if ! confirm_default_yes "确认无误并创建？"; then
         info "已取消，未修改现有节点。"
         return 0
@@ -6865,6 +7046,7 @@ create_vless_reality_node() {
     ensure_node_dependencies || return 1
     require_valid_node_state_if_present || return 1
     if protocol_visible_exists vless; then
+        ui_title '节点管理 > 重建 VLESS Reality'
         load_protocol_state vless || return 1
         existing_port="$PORT"
         existing_protocols=tcp
@@ -6874,6 +7056,8 @@ create_vless_reality_node() {
             return 1
         fi
         [[ "$confirm" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    else
+        ui_title '节点管理 > 创建 VLESS Reality'
     fi
 
     sibling_ports="$(configured_node_ports_csv vless)" || {
@@ -6896,16 +7080,10 @@ create_vless_reality_node() {
     fi
     info "节点端口：$port"
 
-    cat <<EOF
-----------------------------------------
- 请确认节点信息
- 协议：VLESS Reality
- 连接地址：$domain
- 连接端口：$port
- Reality 目标：${server_name}:443
- 节点名称：$name
-----------------------------------------
-EOF
+    ui_title '确认节点信息'
+    printf ' 协议     %s\n 名称     %s\n 地址     %s\n 端口     %s\n' 'VLESS Reality' "$name" "$domain" "$port"
+    printf ' 目标     %s:443\n' "$server_name"
+    ui_rule
     if ! confirm_default_yes "确认无误并创建？"; then
         info "已取消，未修改现有节点。"
         return 0
@@ -6936,6 +7114,7 @@ view_node_link() {
         return 1
     }
 
+    ui_title '节点管理 > 查看节点链接'
     for protocol in vless ss; do
         label="$(node_protocol_display_name "$protocol")" || return 1
         status="$(protocol_node_status "$protocol")" || return 1
@@ -6957,33 +7136,18 @@ view_node_link() {
             err "$label 节点链接生成失败。"
             return 1
         }
-        if [ "$protocol" = "vless" ]; then
-            cat <<EOF
-========================================
- VLESS Reality 节点
-========================================
- 节点地址：$(uri_host "$DOMAIN"):${PORT}
- Reality SNI：${REALITY_SERVER_NAME}
- 流控：${FLOW}
-----------------------------------------
- 链接：
- $uri
-========================================
-EOF
+        ui_text 36 " $label"
+        printf '\n'
+        ui_rule
+        printf ' 名称     %s\n 地址     %s:%s\n' "$NAME" "$(uri_host "$DOMAIN")" "$PORT"
+        if [ "$protocol" = vless ]; then
+            printf ' SNI      %s\n 流控     %s\n' "$REALITY_SERVER_NAME" "$FLOW"
         else
-            cat <<EOF
-========================================
- Shadowsocks 节点
-========================================
- 节点地址：$(uri_host "$DOMAIN"):${PORT}
- 加密方式：${METHOD}
- 密码：${PASSWORD}
-----------------------------------------
- 链接：
- $uri
-========================================
-EOF
+            printf ' 加密     %s\n 密码     %s\n' "$METHOD" "$PASSWORD"
         fi
+        ui_rule
+        printf ' 分享链接\n %s\n' "$uri"
+        ui_edge
         displayed=1
     done
     if [ "$displayed" -eq 1 ]; then
@@ -7049,7 +7213,7 @@ stop_node_runtime_for_deletion() {
         fi
         sleep 1
     fi
-    if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
+    if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ]; then
         fail_after_node_rollback "sing-box 服务仍在运行" "删除前" || true
         return 1
     fi
@@ -7117,9 +7281,9 @@ accept_node_deletion_result() {
             return 1
         fi
     else
-        if [ "$singbox_available" -eq 1 ] || service_is_enabled; then
-            if ! service_disable || service_is_enabled; then
-                fail_after_node_rollback "无法禁用 sing-box 开机启动" "删除前" || true
+        if [ "$singbox_available" -eq 1 ] || ! service_is_disabled; then
+            if ! service_disable || ! service_is_disabled; then
+                fail_after_node_rollback "无法禁用 sing-box 开机自启动" "删除前" || true
                 return 1
             fi
         fi
@@ -7142,7 +7306,7 @@ finish_node_deletion() {
         return 1
     fi
     if [ "$port_unknown" -eq 1 ] && firewall_control_plane_present; then
-        warn "无法从损坏状态中取得可信旧端口，未自动猜测或删除防火墙端口；请进入 [4] 主机防火墙执行一键开启/更新。"
+        warn "无法从损坏状态中取得可信旧端口，未自动猜测或删除防火墙端口。请进入 [4] 主机防火墙，选择 [1] 启用/刷新防火墙。"
     fi
     if node_exists; then
         if [ "$singbox_available" -eq 0 ]; then
@@ -7157,9 +7321,9 @@ finish_node_deletion() {
     else
         if [ "$singbox_available" -eq 1 ]; then
             if [ "$cleanup_mode" -eq 1 ]; then
-                info "损坏的 $label 节点残留已清理，sing-box 服务已停止并禁用开机启动。"
+                info "损坏的 $label 节点残留已清理，sing-box 服务已停止并禁用开机自启动。"
             else
-                info "$label 节点已删除，sing-box 服务已停止并禁用开机启动。"
+                info "$label 节点已删除，sing-box 服务已停止并禁用开机自启动。"
             fi
         else
             info "$label 节点残留配置已删除；sing-box 未安装，无需停止服务。"
@@ -7245,16 +7409,21 @@ delete_node_protocol() {
             info "输入已结束，已取消。"
             return 1
         fi
-    elif ! read -r -p "确认删除 $label 节点？[y/N]: " confirm; then
-        info "输入已结束，已取消。"
-        return 1
+    else
+        ui_title "节点管理 > 删除 $label"
+        printf ' 名称     %s\n 地址     %s:%s\n' "$NAME" "$(uri_host "$DOMAIN")" "$node_port"
+        ui_rule
+        if ! ui_read confirm "确认删除 $label 节点？[y/N]: "; then
+            info "输入已结束，已取消。"
+            return 1
+        fi
     fi
     [[ "$confirm" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
 
     if ! command -v sing-box >/dev/null 2>&1; then
         singbox_available=0
         [ "$cleanup_mode" -eq 1 ] || transaction_validation="static"
-        if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
+        if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ]; then
             err "sing-box 未安装，但服务或残留进程仍在运行；为保留回滚能力，已拒绝删除节点。"
             return 1
         fi
@@ -7685,7 +7854,7 @@ restore_singbox_update_backup() {
     fi
     require_vpsbox_process="$(cat "$backup_dir/service/require-managed")" || return 1
     service_stop 2>/dev/null || true
-    if service_manager_is_active; then
+    if ! service_manager_is_inactive; then
         err "更新后的 sing-box 服务无法停止，已拒绝在运行中覆盖二进制。"
         failed=1
     fi
@@ -7709,7 +7878,7 @@ restore_singbox_update_backup() {
         # 包的维护脚本即使失败也可能已经启动服务。先停止并核验，
         # 再尝试二进制回退，避免覆盖运行中的实例或在回退失败后留下意外服务。
         service_stop 2>/dev/null || true
-        if ! stop_singbox_config_processes 2>/dev/null || service_manager_is_active; then
+        if ! stop_singbox_config_processes 2>/dev/null || ! service_manager_is_inactive; then
             err "回滚软件包后的 sing-box 未能停止，备份已保留：$backup_dir"
             return 1
         fi
@@ -8027,11 +8196,9 @@ prepare_singbox_update_transaction() {
 
     # 更新回滚需要恢复服务管理器的原始 active 状态；精确的 vpsbox 进程匹配
     # 只用于节点运行检查，不能把 active 的自定义/旧布局服务误记为未运行。
-    if service_manager_is_active; then
-        active_before=1
-    fi
-    if service_is_enabled; then
-        enabled_before=1
+    if ! singbox_service_snapshot active_before enabled_before; then
+        rm -rf -- "$temp_dir"
+        return 1
     fi
     [ -z "$(singbox_config_pids)" ] || require_managed_before=1
     begin_singbox_update_transaction \
@@ -8565,8 +8732,8 @@ update_vpsbox() {
     backup_current_vpsbox_for_update "$candidate" "$backup" || return 1
     publish_vpsbox_update_candidate "$candidate" "$backup" || return 1
 
-    info "vpsbox 已更新；旧版本备份：$backup"
-    info "正在重新打开新版管理面板..."
+    info "旧版本已备份：$backup"
+    info "正在启动新版管理面板..."
     cleanup_vpsbox_lock
     reexec_updated_vpsbox "$backup" || {
         status=$?
@@ -8647,11 +8814,12 @@ fail2ban_install_state() {
 
 fail2ban_service_state() {
     if is_systemd; then
-        if systemctl is-active --quiet fail2ban 2>/dev/null; then
-            echo "运行中"
-        else
-            echo "未运行"
-        fi
+        case "$(systemd_active_state fail2ban)" in
+            active) echo 运行中 ;;
+            inactive) echo 未运行 ;;
+            absent) if fail2ban_installed; then echo 未知; else echo 未运行; fi ;;
+            *) echo 未知 ;;
+        esac
     elif [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
         if rc-service fail2ban status >/dev/null 2>&1; then
             echo "运行中"
@@ -8665,7 +8833,12 @@ fail2ban_service_state() {
 
 fail2ban_service_is_enabled() {
     if is_systemd; then
-        systemctl is-enabled --quiet fail2ban 2>/dev/null
+        case "$(systemd_enabled_state fail2ban)" in
+            enabled) return 0 ;;
+            disabled) return 1 ;;
+            absent) fail2ban_installed || return 1 ;;
+        esac
+        return 2
     elif [ "$OS" = "alpine" ]; then
         [ -e /etc/runlevels/default/fail2ban ] || [ -L /etc/runlevels/default/fail2ban ]
     else
@@ -8673,34 +8846,78 @@ fail2ban_service_is_enabled() {
     fi
 }
 
-fail2ban_sshd_state() {
-    local configured_ports
-    local effective_ports
+fail2ban_running_flag() {
+    case "$(fail2ban_service_state)" in
+        运行中) echo 1 ;;
+        未运行) echo 0 ;;
+        *) err "无法确认 Fail2ban 运行状态。"; return 1 ;;
+    esac
+}
 
+fail2ban_enabled_state() {
+    if fail2ban_service_is_enabled; then
+        echo enabled
+    elif [ "$?" = 1 ]; then
+        echo disabled
+    else
+        err "无法确认 Fail2ban 开机自启动状态。"
+        return 1
+    fi
+}
+
+fail2ban_sshd_state() {
+    local configured_ports effective_ports jails
     if ! fail2ban_installed; then
         echo "未启用"
         return
     fi
-
     if ! fail2ban-client status sshd >/dev/null 2>&1; then
-        echo "未启用"
+        # 单个 jail 查询失败也可能是客户端无法连接，只有明确的列表才能证明未启用。
+        if jails="$(LC_ALL=C fail2ban-client status 2>/dev/null)" && [[ "$jails" == *"Jail list:"* ]]; then
+            jails="${jails#*Jail list:}"
+            if [[ ",${jails//[[:space:]]/}," != *,sshd,* ]]; then
+                echo "未启用"
+                return
+            fi
+        fi
+        echo "无法确认"
         return
     fi
 
-    configured_ports="$(awk -F= '/^[[:space:]]*port[[:space:]]*=/ {
+    if ! configured_ports="$(awk -F= '/^[[:space:]]*port[[:space:]]*=/ {
         value=$2
         gsub(/[[:space:]]/, "", value)
         print value
         exit
-    }' "$FAIL2BAN_VPSBOX_SSHD_CONF" 2>/dev/null || true)"
-    effective_ports="$(ssh_effective_ports_csv)" || effective_ports=""
-    if [ -n "$effective_ports" ] &&
-        [ "$configured_ports" = "$effective_ports" ] &&
-        fail2ban_sshd_runtime_ports_match "$effective_ports"; then
-        echo "已启用"
-    else
+    }' "$FAIL2BAN_VPSBOX_SSHD_CONF" 2>/dev/null)" || [ -z "$configured_ports" ] ||
+        ! effective_ports="$(ssh_effective_ports_csv)" || [ -z "$effective_ports" ]; then
+        echo "无法确认"
+    elif [ "$configured_ports" != "$effective_ports" ]; then
         echo "端口未同步"
+    elif fail2ban_sshd_runtime_ports_match "$effective_ports"; then
+        echo "已启用"
+    elif [ "$?" = 1 ]; then
+        echo "端口未同步"
+    else
+        echo "无法确认"
     fi
+}
+
+fail2ban_summary_state() {
+    local service
+    fail2ban_installed || { echo 未安装; return; }
+    service="$(fail2ban_service_state)"
+    case "$service" in
+        运行中) ;;
+        未运行) echo 未运行; return ;;
+        *) echo 无法确认; return ;;
+    esac
+    case "$(fail2ban_sshd_state)" in
+        已启用) echo 运行中 ;;
+        未启用) echo 'SSH 防护未启用' ;;
+        端口未同步) echo 端口未同步 ;;
+        *) echo 无法确认 ;;
+    esac
 }
 
 render_fail2ban_sshd_config() {
@@ -8749,24 +8966,23 @@ fail2ban_action_names() {
 }
 
 fail2ban_sshd_runtime_ports_match() {
+    # 1 为读到不同端口，2 为无法核验。两个返回值都不能通过安装或同步验收。
     local expected_ports actions action action_ports normalized_ports
     local checked=0
 
-    expected_ports="$(normalize_port_csv "${1:-}")" || return 1
-    [ -n "$expected_ports" ] || return 1
-    actions="$(fail2ban_action_names)" || return 1
-    [ -n "$actions" ] || return 1
-
+    expected_ports="$(normalize_port_csv "$1")" || return 2
+    [ -n "$expected_ports" ] || return 2
+    actions="$(fail2ban_action_names)" || return 2
     while IFS= read -r action; do
         [ -n "$action" ] || continue
-        action_ports="$(fail2ban-client get sshd action "$action" port 2>/dev/null)" || return 1
+        action_ports="$(fail2ban-client get sshd action "$action" port 2>/dev/null)" || return 2
         action_ports="${action_ports//[[:space:]]/}"
-        normalized_ports="$(normalize_port_csv "$action_ports")" || return 1
-        [ -n "$normalized_ports" ] && [ "$normalized_ports" = "$expected_ports" ] || return 1
+        normalized_ports="$(normalize_port_csv "$action_ports")" || return 2
+        [ -n "$normalized_ports" ] || return 2
+        [ "$normalized_ports" = "$expected_ports" ] || return 1
         checked=1
     done <<< "$actions"
-
-    [ "$checked" -eq 1 ]
+    [ "$checked" = 1 ] || return 2
 }
 
 fail2ban_deep_check_error() {
@@ -9146,7 +9362,7 @@ chrony_conf_path() {
 }
 
 ntp_sync_state() {
-    local svc units sync
+    local svc sync unit_rc=0
 
     if ! is_systemd; then
         echo "不支持"
@@ -9155,33 +9371,34 @@ ntp_sync_state() {
 
     svc="$(chrony_service_name)"
     if ! command -v chronyc >/dev/null 2>&1; then
-        # Debian 13 按名称查询不存在的单元时会输出空表并返回 1。
-        # 没有匹配项时仍要检查 timesyncd，不能直接认定查询失败。
-        units="$(systemctl list-unit-files "${svc}.service" 2>/dev/null)" || {
-            [ "$?" -eq 1 ] || units=""
-        }
-        if ! grep -q "^${svc}\\.service" <<< "$units"; then
-            # Debian 可能只使用 systemd-timesyncd。服务运行不代表系统时钟已同步。
-            if systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+        systemd_unit_exists "$svc.service" || unit_rc=$?
+    fi
+    if [ "$unit_rc" = 2 ]; then
+        echo "无法检测"
+        return
+    elif [ "$unit_rc" = 1 ]; then
+        # Debian 可能只使用 systemd-timesyncd。服务运行不代表系统时钟已同步。
+        case "$(systemd_active_state systemd-timesyncd)" in
+            active)
                 sync="$(timedatectl show -p NTPSynchronized 2>/dev/null)" || sync=""
                 case "$sync" in
                     NTPSynchronized=yes) echo "已同步（systemd-timesyncd）" ;;
                     NTPSynchronized=no) echo "尚未同步（systemd-timesyncd）" ;;
                     *) echo "systemd-timesyncd 运行中，同步状态无法确认" ;;
                 esac
-            elif [ -z "$units" ]; then
-                echo "无法检测"
-            else
-                echo "未安装"
-            fi
-            return
-        fi
-    fi
-
-    if ! systemctl is-active --quiet "$svc" 2>/dev/null; then
-        echo "未运行"
+                ;;
+            inactive) echo "未运行（systemd-timesyncd）" ;;
+            absent) echo "未安装" ;;
+            *) echo "无法检测" ;;
+        esac
         return
     fi
+
+    case "$(systemd_active_state "$svc")" in
+        active) ;;
+        inactive) echo "未运行"; return ;;
+        *) echo "无法检测"; return ;;
+    esac
 
     if command -v chronyc >/dev/null 2>&1 &&
         chronyc tracking 2>/dev/null | grep -Eq '^Leap status[[:space:]]*:[[:space:]]*Normal'; then
@@ -9360,28 +9577,10 @@ ntp_service_state_is_healthy() {
     systemctl is-enabled --quiet "$svc" 2>/dev/null &&
         systemctl is-active --quiet "$svc" 2>/dev/null || return 1
     if systemd_unit_exists systemd-timesyncd.service; then
-        ! systemctl is-enabled --quiet systemd-timesyncd 2>/dev/null &&
-            ! systemctl is-active --quiet systemd-timesyncd 2>/dev/null || return 1
+        systemd_unit_state_matches systemd-timesyncd disabled inactive || return 1
+    else
+        [ "$?" = 1 ] || return 1
     fi
-}
-
-systemd_unit_state_matches() {
-    local unit="$1" enabled="$2" active="$3"
-    local enabled_state active_state
-
-    enabled_state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-    active_state="$(systemctl is-active "$unit" 2>/dev/null || true)"
-    case "$enabled:$enabled_state" in
-        enabled:enabled|enabled:enabled-runtime|enabled:linked|\
-            enabled:linked-runtime|enabled:alias|disabled:disabled|\
-            disabled:static|disabled:indirect|disabled:masked|\
-            disabled:masked-runtime|disabled:generated|disabled:transient) ;;
-        *) return 1 ;;
-    esac
-    case "$active:$active_state" in
-        active:active|active:reloading|inactive:inactive|inactive:failed) ;;
-        *) return 1 ;;
-    esac
 }
 
 restore_ntp_service_runtime_state() {
@@ -9402,14 +9601,13 @@ repair_ntp_service_state() {
     local timesyncd_enabled="disabled" timesyncd_active="inactive"
 
     info "NTP 配置已存在，正在轻量修复服务状态..."
-    systemctl is-enabled --quiet "$svc" 2>/dev/null && chrony_enabled="enabled"
-    systemctl is-active --quiet "$svc" 2>/dev/null && chrony_active="active"
+    read_systemd_unit_state "$svc" chrony_enabled chrony_active || return 1
     if systemd_unit_exists systemd-timesyncd.service; then
         timesyncd_unit="present"
-        systemctl is-enabled --quiet systemd-timesyncd 2>/dev/null &&
-            timesyncd_enabled="enabled"
-        systemctl is-active --quiet systemd-timesyncd 2>/dev/null &&
-            timesyncd_active="active"
+        read_systemd_unit_state systemd-timesyncd timesyncd_enabled timesyncd_active || return 1
+    elif [ "$?" != 1 ]; then
+        err "无法确认 systemd-timesyncd 是否存在，已取消修复。"
+        return 1
     fi
 
     if ! arm_ntp_service_runtime_rollback "$svc" \
@@ -9424,8 +9622,7 @@ repair_ntp_service_state() {
         retry 3 2 systemctl start "$svc" || failed=1
     fi
     if [ "$failed" -eq 0 ] && [ "$timesyncd_unit" = "present" ] &&
-        { systemctl is-enabled --quiet systemd-timesyncd 2>/dev/null ||
-            systemctl is-active --quiet systemd-timesyncd 2>/dev/null; }; then
+        [ "$timesyncd_enabled:$timesyncd_active" != disabled:inactive ]; then
         systemctl disable --now systemd-timesyncd >/dev/null 2>&1 || failed=1
     fi
     if [ "$failed" -eq 0 ] && ntp_service_state_is_healthy "$svc"; then
@@ -9450,7 +9647,7 @@ show_ntp_runtime_details() {
 
     enabled_state="$(systemctl is-enabled "$svc" 2>/dev/null || echo "unknown")"
     active_state="$(systemctl is-active "$svc" 2>/dev/null || echo "unknown")"
-    info "chrony 开机自启：$enabled_state"
+    info "chrony 开机自启动：$enabled_state"
     info "chrony 运行状态：$active_state"
 
     echo ""
@@ -9483,12 +9680,6 @@ show_ntp_runtime_details() {
     info "系统时间关键状态："
     timedatectl show -p Timezone -p NTP -p NTPSynchronized -p TimeUSec 2>/dev/null || true
     warn "如确认需要立即校准，可手动执行：chronyc makestep"
-}
-
-systemd_unit_exists() {
-    local unit="$1"
-
-    systemctl list-unit-files "$unit" 2>/dev/null | grep -q "^${unit//./\\.}"
 }
 
 ntp_package_installed() {
@@ -9572,6 +9763,8 @@ restore_ntp_unit_state() {
         if systemd_unit_exists "${unit}.service"; then
             systemctl disable --now "$unit" >/dev/null 2>&1 || return 1
             systemd_unit_state_matches "$unit" disabled inactive || return 1
+        elif [ "$?" != 1 ]; then
+            return 1
         fi
         return 0
     fi
@@ -9711,8 +9904,10 @@ stop_chrony_before_restore() {
 
     systemctl stop "$svc" >/dev/null 2>&1 && return 0
     # 首次安装未成功时可能还没有服务，此时仍需恢复安装前的文件。
-    if [ "$(ntp_package_state chrony)" = absent ] && ! systemd_unit_exists "$svc.service"; then
-        return 0
+    if [ "$(ntp_package_state chrony)" = absent ]; then
+        local unit_rc=0
+        systemd_unit_exists "$svc.service" || unit_rc=$?
+        [ "$unit_rc" != 1 ] || return 0
     fi
     err "无法停止 $svc，已保留 NTP 恢复记录。"
     return 1
@@ -9923,15 +10118,17 @@ enable_ntp_sync() {
     fi
     if systemd_unit_exists "${svc}.service"; then
         chrony_unit="present"
-        systemctl is-active --quiet "$svc" 2>/dev/null && chrony_active="active"
-        systemctl is-enabled --quiet "$svc" 2>/dev/null && chrony_enabled="enabled"
+        read_systemd_unit_state "$svc" chrony_enabled chrony_active || return 1
+    elif [ "$?" != 1 ]; then
+        err "无法确认 $svc 是否存在，已取消配置。"
+        return 1
     fi
     if systemd_unit_exists systemd-timesyncd.service; then
         timesyncd_unit="present"
-        systemctl is-active --quiet systemd-timesyncd 2>/dev/null &&
-            timesyncd_active="active"
-        systemctl is-enabled --quiet systemd-timesyncd 2>/dev/null &&
-            timesyncd_enabled="enabled"
+        read_systemd_unit_state systemd-timesyncd timesyncd_enabled timesyncd_active || return 1
+    elif [ "$?" != 1 ]; then
+        err "无法确认 systemd-timesyncd 是否存在，已取消配置。"
+        return 1
     fi
 
     [ "$(manifest_value APPLIED_NTP_CONF 2>/dev/null || true)" = "1" ] &&
@@ -10064,7 +10261,7 @@ enable_ntp_sync() {
         return 1
     fi
 
-    info "正在启用 chrony 并设置开机自启..."
+    info "正在启用 chrony 并设置开机自启动..."
     if ! systemctl enable --now "$svc"; then
         err "chrony 启动失败，正在恢复原 NTP 配置。"
         rollback_active_ntp_operation || true
@@ -10087,6 +10284,10 @@ enable_ntp_sync() {
             rollback_active_ntp_operation || true
             return 1
         fi
+    elif [ "$?" != 1 ]; then
+        err "无法确认 systemd-timesyncd 是否存在，正在恢复原 NTP 配置。"
+        rollback_active_ntp_operation || true
+        return 1
     fi
     clear_active_ntp_operation
     cleanup_ntp_snapshot "$backup_dir" ||
@@ -10717,22 +10918,22 @@ change_ipv4_dns() {
     local dns2=""
     local apply_status
 
-    cat <<EOF
-========================================
- 修改 IPv4 DNS
-========================================
-当前 IPv4 DNS：
-$(ipv4_dns_lines)
-----------------------------------------
- [1] 使用默认 DNS：1.1.1.1 + 8.8.8.8
- [2] 自定义 IPv4 DNS
- [0] 取消
-========================================
-EOF
+    ui_clear
+    ui_title '系统优化 > 修改 IPv4 DNS'
+    printf ' 当前 DNS   %s\n' "$(ui_ipv4_dns)"
+    ui_rule
+    ui_item 1 '使用默认 DNS'
+    printf '      1.1.1.1 / 8.8.8.8\n\n'
+    ui_item 2 '自定义 DNS'
+    ui_back
 
-    if ! read -r -p "请输入选项: " choice; then
+    if ! ui_read choice; then
         info "输入已结束，已取消。"
         return 0
+    fi
+    # 只有显式返回跳过菜单暂停，错误和操作结果仍留给用户查看。
+    if [ "$#" = 1 ]; then
+        printf -v "$1" '%s' "$choice"
     fi
     case "$choice" in
         1)
@@ -10740,8 +10941,9 @@ EOF
             dns2="8.8.8.8"
             ;;
         2)
+            ui_title '修改 IPv4 DNS > 自定义 DNS'
             while true; do
-                if ! read -r -p "请输入 DNS1 IPv4 地址: " dns1; then
+                if ! ui_read dns1 "请输入 DNS1: "; then
                     info "输入已结束，已取消。"
                     return 0
                 fi
@@ -10752,7 +10954,7 @@ EOF
             done
 
             while true; do
-                if ! read -r -p "请输入 DNS2 IPv4 地址，留空跳过: " dns2; then
+                if ! ui_read dns2 "请输入 DNS2（留空跳过）: "; then
                     info "输入已结束，已取消。"
                     return 0
                 fi
@@ -10763,10 +10965,7 @@ EOF
                 err "DNS2 格式不正确，请输入 IPv4 地址，例如 8.8.8.8。"
             done
             ;;
-        0)
-            info "已取消。"
-            return 0
-            ;;
+        0) return 0 ;;
         *)
             warn "无效选项。"
             return 1
@@ -11405,9 +11604,7 @@ restore_fail2ban_sshd_sync_state() {
     else
         failed=1
     fi
-    if [ "$was_running" -eq 0 ] && [ "$(fail2ban_service_state)" = "运行中" ]; then
-        failed=1
-    fi
+    [ "$(fail2ban_running_flag)" = "$was_running" ] || failed=1
     return "$failed"
 }
 
@@ -11486,7 +11683,7 @@ restore_fail2ban_runtime_after_sync() {
     else
         return 1
     fi
-    [ "$(fail2ban_service_state)" != "运行中" ]
+    [ "$(fail2ban_running_flag)" = 0 ]
 }
 
 prune_fail2ban_sshd_backups() {
@@ -11531,7 +11728,7 @@ sync_fail2ban_sshd_port() {
     local ports
     local service_action
     local tmp
-    local was_running=0 prior_state=""
+    local was_running sync_enabled prior_state=""
 
     if ! fail2ban_installed; then
         return 0
@@ -11545,17 +11742,14 @@ sync_fail2ban_sshd_port() {
         info "Fail2ban SSH 防护配置已是当前状态，无需重复同步。"
         return 0
     fi
+    was_running="$(fail2ban_running_flag)" || return 1
+    sync_enabled="$(fail2ban_enabled_state)" || return 1
     if [ -n "${ACTIVE_SSH_TRANSACTION_DIR:-}" ]; then
         # 同步成功后 SSH 防火墙仍可能失败，外层回滚需要区分新建和已有的基线。
         ACTIVE_SSH_FAIL2BAN_TRACKING="$prior_state"
     fi
-    [ "$(fail2ban_service_state)" = "运行中" ] && was_running=1
     manifest_set_once FAIL2BAN_ACTIVE "$([ "$was_running" -eq 1 ] && echo active || echo inactive)" || return 1
-    if fail2ban_service_is_enabled; then
-        manifest_set_once FAIL2BAN_ENABLED enabled || return 1
-    else
-        manifest_set_once FAIL2BAN_ENABLED disabled || return 1
-    fi
+    manifest_set_once FAIL2BAN_ENABLED "$sync_enabled" || return 1
 
     mkdir -p "$FAIL2BAN_CONFIG_DIR" || return 1
     if [ -L "$FAIL2BAN_VPSBOX_SSHD_CONF" ] ||
@@ -11858,12 +12052,14 @@ apply_ssh_port_change() {
 }
 
 ssh_port_change_firewall_hint() {
-    if firewall_runtime_enabled; then
-        echo "vpsbox 防火墙运行中，新端口将自动临时放行并同步。"
-        echo "如厂商另有安全组，仍需先在厂商面板放行新端口。"
+    if [ "$1" = 运行中 ]; then
+        echo " 新端口将自动临时放行并同步。"
+        echo " 请提前放行厂商安全组的新端口。"
     else
-        echo "请先在商家安全组或其他外部防火墙放行即将输入的 TCP 端口。"
+        echo " 请先在厂商安全组或外部防火墙"
+        echo " 放行新的 TCP 端口。"
     fi
+    echo " 验证新连接前，请保留当前连接。"
 }
 
 ssh_restore_snapshot_root() {
@@ -12097,11 +12293,7 @@ restore_ssh_fail2ban_snapshot() {
     else
         failed=1
     fi
-    if [ "$was_running" -eq 1 ]; then
-        [ "$(fail2ban_service_state)" = "运行中" ] || failed=1
-    else
-        [ "$(fail2ban_service_state)" != "运行中" ] || failed=1
-    fi
+    [ "$(fail2ban_running_flag)" = "$was_running" ] || failed=1
     return "$failed"
 }
 
@@ -12120,7 +12312,7 @@ begin_ssh_runtime_transaction() {
     if fail2ban_installed; then
         fail2ban_prior_change_state >/dev/null || return 1
         fail2ban_installed_before=1
-        [ "$(fail2ban_service_state)" = "运行中" ] && fail2ban_running_before=1
+        fail2ban_running_before="$(fail2ban_running_flag)" || return 1
     fi
     create_ssh_restore_snapshot snapshot_dir || return 1
     ACTIVE_SSH_ORIGINAL_PORTS="$original_ports"
@@ -12323,27 +12515,20 @@ restore_ssh_port_to_22() {
 }
 
 ssh_port_change_menu() {
-    local opt
-
+    local opt firewall
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 修改 SSH 端口
-========================================
- 当前 SSH 端口：$(ssh_port_state)
- 新端口：创建时输入，留空默认 23333
-----------------------------------------
-将根据当前 SSH 配置，最小化修改主配置或 vpsbox drop-in。
-$(ssh_port_change_firewall_hint)
-----------------------------------------
- [1] 应用 SSH 端口修改
- [2] 恢复 SSH 端口为 22
-----------------------------------------
- [0] 返回系统优化
-========================================
-EOF
-        read -r -p "请输入选项: " opt || exit 0
+        ui_clear
+        ui_title '系统优化 > 修改 SSH 端口'
+        firewall="$(firewall_runtime_state)"
+        printf ' 当前端口     %s\n 留空默认     %s\n 主机防火墙   %s\n' \
+            "$(ssh_port_state)" 23333 "$firewall"
+        ui_rule
+        ssh_port_change_firewall_hint "$firewall"
+        ui_rule
+        ui_item 1 '修改 SSH 端口'
+        ui_item 2 '恢复 SSH 端口为 22'
+        ui_back
+        ui_read opt || exit 0
         echo ""
 
         case "$opt" in
@@ -12942,24 +13127,34 @@ apply_tcp_buffer_tier() {
 }
 
 tcp_buffer_menu() {
-    local opt
-
+    local opt state tier current
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- TCP 缓冲区调优
-========================================
- 当前状态：$(tcp_buffer_summary_state)
-----------------------------------------
- [1] 第一档（100–300 Mbps / 最大 8 MiB）
- [2] 第二档（301–600 Mbps / 最大 16 MiB）
- [3] 第三档（601–1000 Mbps / 最大 32 MiB）
-----------------------------------------
- [0] 返回系统优化菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || return 0
+        ui_clear
+        ui_title '系统优化 > TCP 缓冲区调优'
+        state="$(tcp_buffer_summary_state)"
+        current=""
+        for tier in 1 2 3; do
+            if [ "$state" = "$(tcp_buffer_tier_description "$tier")" ]; then
+                current="$tier"
+                printf ' 当前档位   %s\n 缓冲上限   %s\n' "${state%%（*}" "$(($(tcp_buffer_tier_max "$tier") / 1048576)) MiB"
+                break
+            fi
+        done
+        [ -n "$current" ] || printf ' 当前状态   %s\n' "$state"
+        ui_rule
+        echo '      参考带宽              缓冲区上限'
+        ui_rule
+        for tier in 1 2 3; do
+            local color=""
+            [ "$current" != "$tier" ] || color=32
+            case "$tier" in
+                1) ui_item 1 '100–300 Mbps              8 MiB' '' "$color" ;;
+                2) ui_item 2 '301–600 Mbps             16 MiB' '' "$color" ;;
+                3) ui_item 3 '601–1000 Mbps            32 MiB' '' "$color" ;;
+            esac
+        done
+        ui_back
+        ui_read opt || return 0
         echo ""
         case "$opt" in
             1|2|3) run_menu_action apply_tcp_buffer_tier "$opt"; pause ;;
@@ -13185,18 +13380,11 @@ ensure_fail2ban_service_running() {
 }
 
 prepare_fail2ban_install_change() {
-    local original_active original_enabled
+    local original_active=inactive original_enabled original_running
 
-    if [ "$(fail2ban_service_state)" = "运行中" ]; then
-        original_active=active
-    else
-        original_active=inactive
-    fi
-    if fail2ban_service_is_enabled; then
-        original_enabled=enabled
-    else
-        original_enabled=disabled
-    fi
+    original_running="$(fail2ban_running_flag)" || return 1
+    [ "$original_running" != 1 ] || original_active=active
+    original_enabled="$(fail2ban_enabled_state)" || return 1
     ensure_change_store || return 1
     backup_change_file_once FAIL2BAN_SSHD "$FAIL2BAN_VPSBOX_SSHD_CONF" || return 1
     manifest_set_once FAIL2BAN_ACTIVE "$original_active" || return 1
@@ -13282,7 +13470,7 @@ install_fail2ban() {
     ensure_fail2ban_nftables_dependency || return 1
 
     ensure_fail2ban_service_running || {
-        err "无法启动 Fail2ban 或设置开机自启。"
+        err "无法启动 Fail2ban 或设置开机自启动。"
         return 1
     }
 
@@ -14736,7 +14924,7 @@ firewall_detect_docker_ports_for_update() {
             warn "检测到本机 Docker 客户端，但 Docker daemon 当前未运行，无法枚举发布端口。"
             if confirm_default_no "本次忽略 Docker 并继续更新防火墙？"; then
                 FW_DOCKER_STOPPED_IGNORED=1
-                warn "本次将按没有 Docker 发布端口处理；启动 Docker 后必须再次执行 [1] 一键开启/更新防火墙。"
+                warn "本次将按没有 Docker 发布端口处理。启动 Docker 后必须再次执行 [1] 启用/刷新防火墙。"
                 return 0
             fi
             info "已取消，未修改防火墙。"
@@ -14759,7 +14947,7 @@ firewall_detect_docker_ports_for_update() {
 
 firewall_config_default_tcp() {
     # 兼容旧配置：三个端口也可能来自当时的监听或节点。只认完整更新写入的策略标记，
-    # 避免升级脚本后由 SSH、节点同步或额外端口操作悄悄开启默认端口。
+    # 避免升级脚本后由 SSH、节点同步或自定义端口操作悄悄开启默认端口。
     [ -f "$FIREWALL_CONFIG" ] && [ ! -L "$FIREWALL_CONFIG" ] || return 1
     if grep -Fxq "$FW_DEFAULT_TCP_MARKER" "$FIREWALL_CONFIG"; then
         printf '%s\n' "$FW_DEFAULT_TCP"
@@ -14783,7 +14971,7 @@ firewall_detect_allowed_ports() {
     known_udp="$(merge_port_csv "$FW_NODE_UDP" "$FW_DOCKER_PUBLIC_UDP" "$FW_EXTRA_UDP")" || return 1
     FW_OTHER_PUBLIC_TCP="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")" || return 1
     FW_OTHER_PUBLIC_UDP="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")" || return 1
-    # 默认端口只用于主机 input，不能并入同时放行 DNAT 转发的额外端口集合。
+    # 默认端口只用于主机 input，不能并入同时放行 DNAT 转发的自定义端口集合。
     FW_ALLOWED_TCP="$(merge_port_csv "$FW_INPUT_DEFAULT_TCP" "$FW_SSH_PORTS" "$FW_NODE_TCP" "$FW_PUBLIC_TCP" "$FW_EXTRA_TCP")" || return 1
     FW_ALLOWED_UDP="$(merge_port_csv "$FW_NODE_UDP" "$FW_PUBLIC_UDP" "$FW_EXTRA_UDP")" || return 1
 }
@@ -15503,7 +15691,7 @@ firewall_create_rollback_snapshot() {
     fi
     if ! firewall_snapshot_persistence_state persistence_state; then
         rm -rf "$build_dir"
-        err "无法确认防火墙开机加载状态，已拒绝创建回滚快照。"
+        err "无法确认防火墙开机自启动状态，已拒绝创建回滚快照。"
         return 1
     fi
     if ! firewall_snapshot_service_state service_state; then
@@ -15930,15 +16118,15 @@ firewall_show_port_summary() {
  Docker UDP：${FW_DOCKER_PUBLIC_UDP:--}
  其他公网 TCP：${FW_OTHER_PUBLIC_TCP:--}
  其他公网 UDP：${FW_OTHER_PUBLIC_UDP:--}
- 额外 TCP：${FW_EXTRA_TCP:--}
- 额外 UDP：${FW_EXTRA_UDP:--}
+ 自定义 TCP：${FW_EXTRA_TCP:--}
+ 自定义 UDP：${FW_EXTRA_UDP:--}
  默认入站策略：拒绝
  出站：不创建规则
  Docker 转发：仅检查已发布端口，不限制容器出站
 ----------------------------------------
 EOF
     if [ "$FW_DOCKER_HOST_NETWORK" = "1" ]; then
-        warn "检测到 host 网络模式容器，当前公网监听已自动纳入。未启动的服务如需其他端口，可通过额外端口提前放行。"
+        warn "检测到 host 网络模式容器，当前公网监听已自动纳入。未启动的服务如需其他端口，可通过自定义端口提前放行。"
     fi
     if [ "$FW_DOCKER_DYNAMIC_PORT" = "1" ]; then
         warn "检测到尚未确定的 Docker 随机发布端口；容器启动后请重新更新防火墙。"
@@ -16747,7 +16935,7 @@ firewall_replace_input_direct_ports() {
     udp="$(normalize_port_csv "$4")" || return 1
     # 一次替换两种协议。旧版 UDP 可能位于 DHCP 前，不能再用它定位 TCP。
     awk -v direct="$FW_DIRECT_PORT_RULE" -v tcp="${tcp//,/, }" -v udp="${udp//,/, }" '
-        # 兼容旧版重复添加额外端口留下的空行，只整理两个受管集合之后的分隔行。
+        # 兼容旧版重复添加自定义端口留下的空行，只整理两个受管集合之后的分隔行。
         after_extra && /^[[:space:]]*$/ { next }
         { after_extra=0 }
         $1 == "set" && $2 ~ /^extra_(tcp|udp)_dnat_ports$/ && $3 == "{" { in_extra=1 }
@@ -16790,7 +16978,7 @@ firewall_build_target_config() {
     firewall_load_state || return 1
     if ! firewall_config_additive_shape_valid \
         "$FIREWALL_CONFIG" "$FW_EXTRA_TCP" "$FW_EXTRA_UDP"; then
-        err "当前防火墙规则结构无法安全执行目标端口增量更新；请使用 [1] 一键开启/更新防火墙。"
+        err "当前防火墙规则结构无法安全执行目标端口增量更新。请使用 [1] 启用/刷新防火墙。"
         return 1
     fi
     firewall_detect_managed_ports || return 1
@@ -16987,15 +17175,15 @@ firewall_apply_added_ports() {
         return 1
     fi
     firewall_managed_file_is_secure "$FIREWALL_CONFIG" || {
-        err "当前防火墙配置不是安全的 vpsbox 受管文件；请使用 [1] 一键开启/更新防火墙。"
+        err "当前防火墙配置不是安全的 vpsbox 受管文件。请使用 [1] 启用/刷新防火墙。"
         return 1
     }
     firewall_state_file_is_secure || {
-        err "当前防火墙状态文件不可用；请使用 [1] 一键开启/更新防火墙。"
+        err "当前防火墙状态文件不可用。请使用 [1] 启用/刷新防火墙。"
         return 1
     }
     if ! firewall_config_additive_shape_valid "$FIREWALL_CONFIG" "$old_tcp" "$old_udp"; then
-        err "当前防火墙规则结构无法安全执行增量更新；请使用 [1] 一键开启/更新防火墙。"
+        err "当前防火墙规则结构无法安全执行增量更新。请使用 [1] 启用/刷新防火墙。"
         return 1
     fi
 
@@ -17021,7 +17209,7 @@ firewall_apply_added_ports() {
     fi
     if [ "$was_runtime" -eq 1 ] && ! firewall_live_direct_ports_match "$work_dir/input.nft"; then
         rm -rf "$work_dir"
-        err "无法确认当前入站端口与磁盘配置一致，请先使用 [1] 一键开启/更新防火墙。"
+        err "无法确认当前入站端口与磁盘配置一致，请先使用 [1] 启用/刷新防火墙。"
         return 1
     fi
     if ! firewall_begin_additive_transaction "$old_direct_tcp" "$was_runtime"; then
@@ -17074,7 +17262,7 @@ firewall_apply_added_ports() {
     if [ "$was_runtime" -eq 1 ]; then
         info "已轻量放行 $protocols 端口：$port"
     else
-        info "额外端口已保存；防火墙下次启动时会自动放行：$port"
+        info "自定义端口已保存；防火墙下次启动时会自动放行：$port"
     fi
 }
 
@@ -17238,29 +17426,65 @@ firewall_view_rules() {
         FW_LIVE_EXTRA_DNAT_UDP=""
     fi
     persistence_state="$(firewall_persistence_state)"
-    cat <<EOF
-========================================
- 当前放行端口
-========================================
- 类型           协议       端口
-----------------------------------------
- 主机入站       TCP        ${FW_LIVE_INPUT_TCP:--}
- 主机入站       UDP        ${FW_LIVE_INPUT_UDP:--}
- Docker 转发    TCP        ${FW_LIVE_DOCKER_TCP:--}
- Docker 转发    UDP        ${FW_LIVE_DOCKER_UDP:--}
- 额外 DNAT      TCP        ${FW_LIVE_EXTRA_DNAT_TCP:--}
- 额外 DNAT      UDP        ${FW_LIVE_EXTRA_DNAT_UDP:--}
-----------------------------------------
- 防火墙：$runtime_state
- 开机加载：$persistence_state
- 出站规则：不创建
-========================================
-EOF
+    ui_clear
+    ui_title '主机防火墙 > 实际放行端口'
+    ui_firewall_status "$runtime_state" "$persistence_state"
+    ui_rule
+    printf ' 主机入站\n TCP: %s\n UDP: %s\n' "${FW_LIVE_INPUT_TCP:--}" "${FW_LIVE_INPUT_UDP:--}"
+    ui_rule
+    printf ' Docker 转发\n TCP: %s\n UDP: %s\n' "${FW_LIVE_DOCKER_TCP:--}" "${FW_LIVE_DOCKER_UDP:--}"
+    ui_rule
+    printf ' 自定义 DNAT\n TCP: %s\n UDP: %s\n' "${FW_LIVE_EXTRA_DNAT_TCP:--}" "${FW_LIVE_EXTRA_DNAT_UDP:--}"
+    ui_rule
     if [ "$runtime_state" = "运行中" ]; then
-        echo "说明：以上端口直接读取自当前 nftables 规则。新增服务使用未放行端口时，请执行 [1] 更新。"
+        echo ' 数据来自当前 nftables 生效规则'
     else
-        echo "说明：当前没有正在生效的 vpsbox 防火墙规则；NAT 映射和商家安全组需单独设置。"
+        echo ' 当前没有正在生效的 vpsbox 防火墙规则'
     fi
+    ui_edge
+}
+
+ui_firewall_status() {
+    local symbol=○
+    [ "$1" != 运行中 ] || symbol=●
+    printf ' '
+    ui_status "$1" "$symbol $1"
+    printf ' | nftables %s\n   开机自启动   ' "$(firewall_install_state)"
+    ui_status "$2"
+    printf '\n'
+}
+
+# TCP、UDP 各自按完整端口换行，检测失败的说明也占单独一格。
+ui_port_column() {
+    local port line=""
+    local -a ports
+    IFS=, read -ra ports <<< "$1"
+    for port in "${ports[@]}"; do
+        if [ -n "$line" ] && (( ${#line} + ${#port} + 1 > 12 )); then
+            printf '%s\n' "$line"
+            line=""
+        fi
+        line+="${line:+,}$port"
+    done
+    printf '%s\n' "${line:--}"
+}
+
+ui_port_row() {
+    local label="$1" i
+    local -a tcp udp
+    mapfile -t tcp < <(ui_port_column "$2")
+    mapfile -t udp < <(ui_port_column "$3")
+    for ((i=0; i<${#tcp[@]} || i<${#udp[@]}; i++)); do
+        printf ' '
+        pad_right_display "$label" 12
+        if [ -n "${udp[i]:-}" ]; then
+            pad_right_display "${tcp[i]:-}" 16
+            printf '%s\n' "${udp[i]}"
+        else
+            printf '%s\n' "${tcp[i]}"
+        fi
+        label=""
+    done
 }
 
 firewall_save_inactive_state() {
@@ -17279,8 +17503,8 @@ firewall_commit_port_state() {
     if firewall_control_plane_present; then
         firewall_apply_desired_state "$FW_EXTRA_TCP" "$FW_EXTRA_UDP"
     else
-        firewall_save_inactive_state || { err "额外端口保存失败。"; return 1; }
-        info "额外端口已保存；启用主机防火墙时会自动使用。"
+        firewall_save_inactive_state || { err "自定义端口保存失败。"; return 1; }
+        info "自定义端口已保存；启用主机防火墙时会自动使用。"
     fi
 }
 
@@ -17295,7 +17519,7 @@ firewall_prompt_port() {
 }
 
 firewall_load_menu_state() {
-    # 未提交的额外端口可能已写入状态文件。展示、查重和计算增删前都要先恢复。
+    # 未提交的自定义端口可能已写入状态文件。展示、查重和计算增删前都要先恢复。
     firewall_settle_pending_port_transition || return 1
     firewall_recover_before_sync || return 1
     firewall_load_state
@@ -17309,16 +17533,16 @@ firewall_add_extra_port() {
     old_udp="$FW_EXTRA_UDP"
     case "$protocol" in
         tcp)
-            csv_contains_port "$FW_EXTRA_TCP" "$port" && { info "额外 TCP 列表已包含端口：$port"; return 0; }
+            csv_contains_port "$FW_EXTRA_TCP" "$port" && { info "自定义 TCP 列表已包含端口：$port"; return 0; }
             FW_EXTRA_TCP="$(csv_add_port "$FW_EXTRA_TCP" "$port")"
             ;;
         udp)
-            csv_contains_port "$FW_EXTRA_UDP" "$port" && { info "额外 UDP 列表已包含端口：$port"; return 0; }
+            csv_contains_port "$FW_EXTRA_UDP" "$port" && { info "自定义 UDP 列表已包含端口：$port"; return 0; }
             FW_EXTRA_UDP="$(csv_add_port "$FW_EXTRA_UDP" "$port")"
             ;;
         both)
             if csv_contains_port "$FW_EXTRA_TCP" "$port" && csv_contains_port "$FW_EXTRA_UDP" "$port"; then
-                info "额外 TCP/UDP 列表已包含端口：$port"
+                info "自定义 TCP/UDP 列表已包含端口：$port"
                 return 0
             fi
             FW_EXTRA_TCP="$(csv_add_port "$FW_EXTRA_TCP" "$port")"
@@ -17330,7 +17554,7 @@ firewall_add_extra_port() {
         firewall_apply_added_ports "$protocol" "$port" "$old_tcp" "$old_udp"
     else
         firewall_save_inactive_state || return 1
-        info "额外端口已保存；启用主机防火墙时会自动使用。"
+        info "自定义端口已保存；启用主机防火墙时会自动使用。"
     fi
 }
 
@@ -17340,11 +17564,11 @@ firewall_remove_extra_port() {
     port="$(firewall_prompt_port)" || return 1
     case "$protocol" in
         tcp)
-            csv_contains_port "$FW_EXTRA_TCP" "$port" || { warn "额外 TCP 列表中没有端口 $port。"; return 0; }
+            csv_contains_port "$FW_EXTRA_TCP" "$port" || { warn "自定义 TCP 列表中没有端口 $port。"; return 0; }
             FW_EXTRA_TCP="$(csv_remove_port "$FW_EXTRA_TCP" "$port")"
             ;;
         udp)
-            csv_contains_port "$FW_EXTRA_UDP" "$port" || { warn "额外 UDP 列表中没有端口 $port。"; return 0; }
+            csv_contains_port "$FW_EXTRA_UDP" "$port" || { warn "自定义 UDP 列表中没有端口 $port。"; return 0; }
             FW_EXTRA_UDP="$(csv_remove_port "$FW_EXTRA_UDP" "$port")"
             ;;
         *) return 1 ;;
@@ -17355,7 +17579,7 @@ firewall_remove_extra_port() {
 firewall_clear_extra_ports() {
     local answer
     firewall_load_menu_state || return 1
-    read -r -p "清空所有额外 TCP/UDP 放行端口？请输入 YES：" answer || return 1
+    read -r -p "清空所有自定义 TCP/UDP 放行端口？请输入 YES：" answer || return 1
     [ "$answer" = "YES" ] || { info "已取消。"; return 0; }
     FW_EXTRA_TCP=""
     FW_EXTRA_UDP=""
@@ -17366,25 +17590,23 @@ firewall_extra_ports_menu() {
     local opt
     while true; do
         firewall_load_menu_state || return 1
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 额外放行端口
-========================================
- TCP：${FW_EXTRA_TCP:--}
- UDP：${FW_EXTRA_UDP:--}
-----------------------------------------
- [1] 添加 TCP 端口
- [2] 添加 UDP 端口
- [3] 同时添加 TCP/UDP 端口
- [4] 删除 TCP 端口
- [5] 删除 UDP 端口
- [6] 清空额外端口
-----------------------------------------
- [0] 返回主机防火墙
-========================================
-EOF
-        read -r -p "请输入选项: " opt || return 0
+        ui_clear
+        ui_title '主机防火墙 > 自定义端口'
+        if (( ${#FW_EXTRA_TCP} + ${#FW_EXTRA_UDP} <= 20 )); then
+            printf ' TCP: %-12s UDP: %s\n' "${FW_EXTRA_TCP:--}" "${FW_EXTRA_UDP:--}"
+        else
+            printf ' TCP: %s\n UDP: %s\n' "${FW_EXTRA_TCP:--}" "${FW_EXTRA_UDP:--}"
+        fi
+        ui_rule
+        ui_item 1 '放行 TCP'
+        ui_item 2 '放行 UDP'
+        ui_item 3 '放行 TCP+UDP'
+        ui_rule
+        ui_item 4 '移除 TCP'
+        ui_item 5 '移除 UDP'
+        ui_item 6 清空自定义端口
+        ui_back
+        ui_read opt || return 0
         echo ""
         case "$opt" in
             1) run_menu_action firewall_add_extra_port tcp; pause ;;
@@ -17417,7 +17639,7 @@ firewall_disable_internal() {
         fi
         if ! firewall_snapshot_service_state service_state || [ "$service_state" != inactive ] ||
             ! firewall_snapshot_persistence_state persistence_state || [ "$persistence_state" != disabled ]; then
-            err "无法确认防火墙服务已停止且自启已关闭，已保留管理文件便于重试。"
+            err "无法确认防火墙服务已停止且开机自启动已关闭，已保留管理文件便于重试。"
             return 1
         fi
     fi
@@ -17444,7 +17666,10 @@ firewall_disable() {
         info "主机防火墙未启用，无需关闭。"
         return 0
     fi
-    read -r -p "关闭后将不再由 vpsbox 限制入站连接，输入 YES 确认：" answer || return 1
+    ui_title '主机防火墙 > 停用并移除'
+    echo ' 停用后，vpsbox 将不再限制入站连接。'
+    ui_rule
+    ui_read answer '输入 YES 确认停用: ' || return 1
     [ "$answer" = "YES" ] || { info "已取消。"; return 0; }
     firewall_disable_internal
 }
@@ -17452,25 +17677,25 @@ firewall_disable() {
 firewall_menu() {
     local opt ssh_ports node_tcp node_udp docker_tcp docker_udp public_tcp public_udp protocol
     local ssh_known node_tcp_known node_udp_known docker_tcp_known docker_udp_known known_tcp known_udp
-    local default_tcp_label
+    local default_tcp_pending
 
     while true; do
         firewall_load_menu_state || return 1
-        default_tcp_label="$FW_DEFAULT_TCP"
+        default_tcp_pending=0
         if [ ! -f "$FIREWALL_CONFIG" ] || [ -z "$(firewall_config_default_tcp)" ]; then
-            default_tcp_label+="（执行 [1] 后生效）"
+            default_tcp_pending=1
         fi
         ssh_ports="$(firewall_ssh_ports_csv 2>/dev/null)" || ssh_ports="无法确认"
-        node_tcp="-"
-        node_udp="-"
+        node_tcp=""
+        node_udp=""
         for protocol in vless ss; do
             if load_protocol_state "$protocol" >/dev/null 2>&1; then
-                [ "$node_tcp" = "-" ] && node_tcp=""
-                node_tcp="$(csv_add_port "$node_tcp" "$PORT")"
-                if [ "$protocol" = "ss" ]; then
-                    [ "$node_udp" = "-" ] && node_udp=""
-                    node_udp="$(csv_add_port "$node_udp" "$PORT")"
-                fi
+                [ "$node_tcp" = 无法确认 ] || node_tcp="$(csv_add_port "$node_tcp" "$PORT")"
+                [ "$protocol" != ss ] || node_udp="$PORT"
+            elif [ "$(protocol_node_status "$protocol" 2>/dev/null)" != absent ]; then
+                # 节点损坏不能视为空列表。只有 Shadowsocks 使用 UDP。
+                node_tcp=无法确认
+                [ "$protocol" != ss ] || node_udp=无法确认
             fi
         done
         node_tcp="${node_tcp:--}"
@@ -17496,45 +17721,39 @@ firewall_menu() {
             docker_udp_known="$(normalize_port_csv "$docker_udp" 2>/dev/null || true)"
             known_tcp="$(merge_port_csv "$FW_DEFAULT_TCP" "$ssh_known" "$node_tcp_known" "$docker_tcp_known" "$FW_EXTRA_TCP")"
             known_udp="$(merge_port_csv "$node_udp_known" "$docker_udp_known" "$FW_EXTRA_UDP")"
-            if [ -n "$ssh_known" ]; then
+            if [ -n "$ssh_known" ] && [ "$node_tcp" != 无法确认 ]; then
                 public_tcp="$(subtract_port_csv "$FW_PUBLIC_TCP" "$known_tcp")"
             fi
-            public_udp="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")"
+            if [ "$node_udp" != 无法确认 ]; then
+                public_udp="$(subtract_port_csv "$FW_PUBLIC_UDP" "$known_udp")"
+            fi
             public_tcp="${public_tcp:--}"
             public_udp="${public_udp:--}"
         fi
 
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 主机防火墙
-========================================
- nftables：$(firewall_install_state)
- 防火墙：$(firewall_runtime_state)
- 开机加载：$(firewall_persistence_state)
-----------------------------------------
- 默认 TCP：$default_tcp_label
- SSH TCP：$ssh_ports
- 节点 TCP：$node_tcp
- 节点 UDP：$node_udp
- Docker TCP：$docker_tcp
- Docker UDP：$docker_udp
- 其他公网 TCP：$public_tcp
- 其他公网 UDP：$public_udp
- 额外 TCP：${FW_EXTRA_TCP:--}
- 额外 UDP：${FW_EXTRA_UDP:--}
- 默认入站：拒绝未放行的连接
- 出站规则：不创建
-----------------------------------------
- [1] 一键开启/更新防火墙
- [2] 查看当前放行端口
- [3] 管理额外放行端口
- [4] 关闭并移除 vpsbox 防火墙
-----------------------------------------
- [0] 返回主菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || return 0
+        ui_clear
+        ui_title '主菜单 > 主机防火墙'
+        ui_firewall_status "$(firewall_runtime_state)" "$(firewall_persistence_state)"
+        ui_rule
+        echo ' 端口来源    TCP             UDP'
+        ui_port_row 默认 "$FW_DEFAULT_TCP" -
+        ui_port_row SSH "$ssh_ports" -
+        ui_port_row 节点 "$node_tcp" "$node_udp"
+        ui_port_row Docker "$docker_tcp" "$docker_udp"
+        ui_port_row 其他公网 "$public_tcp" "$public_udp"
+        ui_port_row 自定义 "${FW_EXTRA_TCP:--}" "${FW_EXTRA_UDP:--}"
+        ui_rule
+        if [ "$default_tcp_pending" = 1 ]; then
+            echo ' 默认 TCP 端口执行 [1] 后生效'
+        fi
+        echo ' 默认入站拒绝，出站不设规则'
+        ui_rule
+        ui_item 1 启用/刷新防火墙
+        ui_item 2 查看实际放行端口
+        ui_item 3 自定义放行端口
+        ui_item 4 停用并移除防火墙
+        ui_back
+        ui_read opt || return 0
         echo ""
         case "$opt" in
             1) run_menu_action firewall_apply_desired_state; pause ;;
@@ -17550,18 +17769,10 @@ EOF
 # ==============================================================================
 # 7. 检测：一键检测
 # ==============================================================================
-check_table_header() {
-    cat <<'EOF'
-----------------------------------------
- 状态   | 项目             | 结果
---------+------------------+------------
-EOF
-}
-
-check_table_footer() {
-    cat <<'EOF'
---------+------------------+------------
-EOF
+ui_check_section() {
+    ui_text '1;36' " $1"
+    printf '\n'
+    ui_rule
 }
 
 display_width() {
@@ -17597,15 +17808,41 @@ pad_right_display() {
 }
 
 check_row() {
+    local color label="$2" detail="${3:-}" line
     case "$1" in
-        OK) CHECK_OK_COUNT=$(( ${CHECK_OK_COUNT:-0} + 1 )) ;;
-        INFO) CHECK_INFO_COUNT=$(( ${CHECK_INFO_COUNT:-0} + 1 )) ;;
-        WARN) CHECK_WARN_COUNT=$(( ${CHECK_WARN_COUNT:-0} + 1 )) ;;
-        FAIL) CHECK_FAIL_COUNT=$(( ${CHECK_FAIL_COUNT:-0} + 1 )) ;;
+        OK)   color=32; CHECK_OK_COUNT=$(( ${CHECK_OK_COUNT:-0} + 1 )) ;;
+        INFO) color=36; CHECK_INFO_COUNT=$(( ${CHECK_INFO_COUNT:-0} + 1 )) ;;
+        WARN) color=33; CHECK_WARN_COUNT=$(( ${CHECK_WARN_COUNT:-0} + 1 )) ;;
+        FAIL) color=31; CHECK_FAIL_COUNT=$(( ${CHECK_FAIL_COUNT:-0} + 1 )) ;;
+        *) return 1 ;;
     esac
-    printf ' %-6s | ' "$1"
-    pad_right_display "$2" 16
-    printf ' | %s\n' "${3:-}"
+    printf ' '
+    ui_text "$color" "$1"
+    printf '%*s' "$((6 - ${#1}))" ''
+    # 终端按字段续行，不拆地址或路径；重定向时每个检测项仍占一行，方便日志检索。
+    if [ ! -t 1 ]; then
+        pad_right_display "$label" 12
+        printf '  %s\n' "${detail//$'\n'/；}"
+        return
+    fi
+    case "$label" in
+        回国流量限制) label=回国限制; detail="${detail//；/$'\n'}" ;;
+        IP\ 出站策略) label='IP 出站' ;;
+        首次安装|*节点|日志限制) detail="${detail// \/ /$'\n'}" ;;
+        Fail2ban) detail="${detail//，/$'\n'}" ;;
+    esac
+    if (( $(display_width "$label") > 12 )); then
+        printf '%s\n%20s' "$label" ''
+    else
+        pad_right_display "$label" 12
+        printf ' '
+    fi
+    printf '%s\n' "${detail%%$'\n'*}"
+    while [[ "$detail" == *$'\n'* ]]; do
+        detail="${detail#*$'\n'}"
+        line="${detail%%$'\n'*}"
+        printf '%20s%s\n' '' "$line"
+    done
 }
 
 check_ok() {
@@ -17685,7 +17922,7 @@ self_check_system_basics() {
     state="$(ntp_sync_state)"
     case "$state" in
         已同步|已同步（*）) check_ok "NTP 同步" "$state" ;;
-        未安装|不支持) check_info "NTP 同步" "$state" ;;
+        未安装|未运行（systemd-timesyncd）|不支持) check_info "NTP 同步" "$state" ;;
         未运行) check_fail "NTP 同步" "$state" ;;
         *) check_warn "NTP 同步" "$state" ;;
     esac
@@ -17703,7 +17940,11 @@ self_check_node_stack() {
         has_node_artifacts="1"
         if ! require_valid_node_state_if_present >/dev/null 2>&1; then
             node_integrity_failed="1"
-            check_fail "配置完整性" "未通过"
+            if command -v jq >/dev/null 2>&1; then
+                check_fail "配置完整性" "未通过"
+            else
+                check_fail "配置完整性" "无法检测（缺少 jq）"
+            fi
         fi
     fi
     if singbox_installed; then
@@ -17844,8 +18085,10 @@ self_check_access_security() {
         state="$(fail2ban_service_state)"
         if [ "$state" != "运行中" ]; then
             detail="已安装，但服务$state"
-        elif ! fail2ban_service_is_enabled; then
-            detail="已安装，但未启用自启"
+        elif ! state="$(fail2ban_enabled_state 2>/dev/null)"; then
+            detail="无法确认开机自启动状态"
+        elif [ "$state" != enabled ]; then
+            detail="已安装，但未启用开机自启动"
         else
             state="$(fail2ban_sshd_state)"
             if [ "$state" = "已启用" ]; then
@@ -17860,7 +18103,7 @@ self_check_access_security() {
     if ! firewall_control_plane_present; then
         if [ -e "$FIREWALL_STATE_FILE" ] || [ -L "$FIREWALL_STATE_FILE" ]; then
             if firewall_state_file_is_secure && (firewall_load_state >/dev/null 2>&1); then
-                check_info "主机防火墙" "未启用，已保存额外端口"
+                check_info "主机防火墙" "未启用，已保存自定义端口"
             else
                 check_fail "主机防火墙" "未启用，但状态文件不完整或不安全"
             fi
@@ -17877,12 +18120,12 @@ self_check_access_security() {
     else
         check_ok "主机防火墙" "运行中"
         if firewall_persistence_enabled && firewall_service_active; then
-            check_ok "防火墙自启" "已启用"
+            check_ok "防火墙开机自启动" "已启用"
         else
-            check_fail "防火墙自启" "未正常启用"
+            check_fail "防火墙开机自启动" "未正常启用"
         fi
         if (firewall_config_matches_expected) >/dev/null 2>&1; then
-            check_ok "防火墙端口" "与默认端口、SSH、节点、Docker、公网监听及额外端口一致"
+            check_ok "防火墙端口" "配置一致"
         else
             case "$?" in
                 1) check_fail "防火墙端口" "配置已过期，请执行防火墙更新" ;;
@@ -18030,14 +18273,10 @@ self_check_maintenance() {
 self_check_ports_report() {
     local ports_report
 
-    if ports_report="$(show_ports_security_group 2>&1)"; then
-        check_table_footer
-        printf '%s\n' "$ports_report"
-    else
+    if ! ports_report="$(show_ports_security_group 2>&1)"; then
         check_warn "端口扫描" "未完成"
-        check_table_footer
-        [ -z "$ports_report" ] || printf '%s\n' "$ports_report"
     fi
+    [ -z "$ports_report" ] || printf '%s\n' "$ports_report"
 }
 
 run_self_check() {
@@ -18048,22 +18287,29 @@ run_self_check() {
 
     detect_os
 
-    cat <<EOF
-========================================
- 一键检测
-========================================
-EOF
-    check_table_header
-
+    ui_clear
+    ui_title '主菜单 > 一键检测'
+    ui_check_section 系统信息
     self_check_system_basics
+    ui_rule
+    ui_check_section 节点服务
     self_check_node_stack
+    ui_rule
+    ui_check_section 访问与安全
     self_check_access_security
+    ui_rule
+    ui_check_section 网络与维护
     self_check_network_tuning
     self_check_maintenance
     self_check_ports_report
 
-    printf '\n检测结果：OK %s / INFO %s / WARN %s / FAIL %s\n' \
-        "$CHECK_OK_COUNT" "$CHECK_INFO_COUNT" "$CHECK_WARN_COUNT" "$CHECK_FAIL_COUNT"
+    ui_edge
+    ui_text 32 " OK $CHECK_OK_COUNT"
+    ui_text 36 "   INFO $CHECK_INFO_COUNT"
+    ui_text 33 "   WARN $CHECK_WARN_COUNT"
+    ui_text 31 "   FAIL $CHECK_FAIL_COUNT"
+    printf '\n'
+    ui_edge
 }
 
 # ==============================================================================
@@ -18083,14 +18329,9 @@ uninstall_singbox_and_nodes() {
         fi
     fi
 
-    if service_manager_is_active; then
-        was_active=1
-    fi
+    singbox_service_snapshot was_active was_enabled || return 1
     if [ -n "$(singbox_config_pids)" ]; then
         require_vpsbox_process=1
-    fi
-    if service_is_enabled; then
-        was_enabled=1
     fi
 
     info "正在停止并禁用 sing-box 服务..."
@@ -18100,7 +18341,7 @@ uninstall_singbox_and_nodes() {
         return 1
     fi
     sleep 1
-    if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
+    if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ]; then
         err "sing-box 服务仍在运行，已取消删除。"
         return 1
     fi
@@ -18132,7 +18373,7 @@ uninstall_singbox_and_nodes() {
     if [ "$package_remove_failed" -eq 1 ]; then
         err "sing-box 软件包卸载失败，vpsbox 未继续删除服务文件、二进制或节点配置。"
         if restore_singbox_service_state "$was_enabled" "$was_active" "$require_vpsbox_process"; then
-            info "已恢复 sing-box 原运行与自启状态。"
+            info "已恢复 sing-box 原运行与开机自启动状态。"
         else
             err "sing-box 原服务状态恢复失败，请立即检查服务、软件包和节点配置。"
         fi
@@ -18160,8 +18401,8 @@ uninstall_singbox_and_nodes() {
     rm -f /var/log/sing-box* || failed=1
     hash -r
 
-    if service_manager_is_active || [ -n "$(singbox_config_pids)" ] ||
-        service_is_enabled || singbox_artifacts_present; then
+    if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ] ||
+        ! service_is_disabled || singbox_artifacts_present; then
         err "仍检测到 sing-box 的进程、软件包、服务或配置残留。"
         failed=1
     fi
@@ -18182,10 +18423,17 @@ uninstall_all() {
 
     require_no_pending_service_or_port_transaction || return 1
     require_no_pending_system_rollback || return 1
-    echo "此操作会卸载 vpsbox 管理命令。"
-    echo "默认不会删除 sing-box，也不会删除节点配置。"
-    echo "如有已记录的系统设置，卸载前可选择恢复。"
-    if ! read -r -p "确认卸载 vpsbox？请输入 YES：" confirm; then
+    ui_clear
+    ui_title '主菜单 > 卸载 vpsbox'
+    echo ' 此操作将删除 vpsbox 管理命令。'
+    echo
+    echo ' 默认保留 sing-box 和节点配置。'
+    echo ' 已记录的系统改动可选择恢复。'
+    echo ' 受管防火墙必须先关闭并移除。'
+    ui_rule
+    echo ' 输入 YES 确认卸载，其他输入取消。'
+    ui_edge
+    if ! ui_read confirm '确认卸载: '; then
         info "输入已结束，已取消卸载。"
         return 0
     fi
@@ -18193,6 +18441,7 @@ uninstall_all() {
 
     if firewall_artifacts_present; then
         has_firewall=1
+        ui_rule
         echo "检测到由 vpsbox 管理的主机防火墙。"
         if ! read -r -p "卸载前必须关闭并移除该防火墙，输入 YES 继续：" remove_firewall; then
             info "输入已结束，已取消卸载。"
@@ -18208,7 +18457,9 @@ uninstall_all() {
         info "未安装 sing-box，无需删除节点配置。"
     else
         has_singbox=1
-        if ! read -r -p "是否同时删除 sing-box 和所有节点配置？请输入 YES 确认：" remove_singbox; then
+        ui_rule
+        echo ' 是否同时删除 sing-box 和所有节点配置？'
+        if ! ui_read remove_singbox '输入 YES 删除，其他输入保留: '; then
             info "输入已结束，已取消卸载。"
             return 0
         fi
@@ -18316,8 +18567,10 @@ change_system_hostname() {
         err "当前主机名为空，已取消修改。"
         return 1
     }
-    echo "当前主机名：$old"
-    if ! read -r -p "请输入新主机名（留空取消）: " new; then
+    ui_title '系统优化 > 修改主机名'
+    printf ' 当前主机名   %s\n' "$old"
+    ui_rule
+    if ! ui_read new "请输入新主机名（留空取消）: "; then
         info "输入已结束，已取消。"
         return 0
     fi
@@ -18913,11 +19166,9 @@ restore_vpsbox_system_changes() {
         fi
     done < <(system_change_items)
 
-    echo "----------------------------------------"
-    echo " 恢复成功：$restored 项"
-    echo " 恢复失败：$failed 项"
-    echo " 无记录：$absent 项"
-    echo "----------------------------------------"
+    ui_title '系统改动 > 恢复结果'
+    printf ' 恢复成功   %s 项\n 恢复失败   %s 项\n 无记录     %s 项\n' "$restored" "$failed" "$absent"
+    ui_edge
     if [ "$failed" -ne 0 ]; then
         err "部分项目恢复失败；失败项目的剩余记录未清理，请检查后重试。"
         return 1
@@ -18949,23 +19200,18 @@ system_changes_menu() {
     local opt
 
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- vpsbox 系统改动
-========================================
- [1] 恢复全部已记录项目
- [2] IPv4 DNS：$(system_change_state_text dns)
- [3] BBR + fq：$(system_change_state_text bbr)
- [4] Fail2ban：$(system_change_state_text fail2ban)
- [5] journald 日志限制：$(system_change_state_text journald)
- [6] NTP 时间同步：$(system_change_state_text ntp)
- [7] TCP 缓冲区：$(system_change_state_text tcp_buffer)
-----------------------------------------
- [0] 返回系统优化菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || return 0
+        ui_clear
+        ui_title '系统优化 > 系统改动'
+        ui_item 1 恢复全部已记录项目
+        ui_rule
+        ui_item 2 'IPv4 DNS' "$(system_change_state_text dns)"
+        ui_item 3 'BBR + fq' "$(system_change_state_text bbr)"
+        ui_item 4 Fail2ban "$(system_change_state_text fail2ban)"
+        ui_item 5 'journald 日志限制' "$(system_change_state_text journald)"
+        ui_item 6 'NTP 时间同步' "$(system_change_state_text ntp)"
+        ui_item 7 'TCP 缓冲区' "$(system_change_state_text tcp_buffer)"
+        ui_back
+        ui_read opt || return 0
         echo ""
 
         case "$opt" in
@@ -18992,7 +19238,7 @@ rollback_singbox_service_action() {
 
     ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS=()
     # 原本没有本地 unit 时，须在删除新定义之前撤销它创建的自启链接。
-    if [ "$was_enabled" = 0 ] && service_is_enabled; then
+    if [ "$was_enabled" = 0 ] && ! service_is_disabled; then
         restore_singbox_service_enabled 0 || failed=1
     fi
     if [ -n "$backup" ]; then
@@ -19016,7 +19262,7 @@ rollback_singbox_service_action() {
         fi
     fi
     if [ "$failed" != 0 ]; then
-        err "sing-box 服务状态未能确认完整恢复，请检查服务定义、自启和监听。${backup:+快照已保留：$backup}"
+        err "sing-box 服务状态未能确认完整恢复，请检查服务定义、开机自启动和监听。${backup:+快照已保留：$backup}"
         return 1
     fi
     [ -z "$backup" ] || rm -rf -- "$backup" || warn "服务快照清理失败：$backup"
@@ -19026,8 +19272,7 @@ rollback_singbox_service_action() {
 apply_checked_singbox_service() {
     local action="$1" was_active=0 was_enabled=0 managed=0 backup="" unit="" failure=""
 
-    if service_manager_is_active; then was_active=1; fi
-    if service_is_enabled; then was_enabled=1; fi
+    singbox_service_snapshot was_active was_enabled || return 1
     [ -z "$(singbox_config_pids)" ] || managed=1
     if [ "$action:$was_active:$managed" != start:0:0 ] || ! singbox_service_definition_is_current; then
         # 这里只会改写本地服务定义，不覆盖软件包提供的 unit。
@@ -19049,7 +19294,7 @@ apply_checked_singbox_service() {
     if [ -n "$backup" ]; then
         setup_service || failure="设置 sing-box 服务失败。"
     elif [ "$was_enabled" = 0 ]; then
-        service_enable || failure="设置 sing-box 自启失败。"
+        service_enable || failure="设置 sing-box 开机自启动失败。"
     fi
     if [ -z "$failure" ]; then
         ACTIVE_SINGBOX_SERVICE_ROLLBACK_ARGS+=(1)
@@ -19090,11 +19335,16 @@ start_service_action() {
     if service_is_running &&
         verify_current_node_runtime &&
         singbox_service_definition_is_current; then
-        if ! service_is_enabled; then
-            service_enable || {
-                err "sing-box 正在运行，但设置开机自启失败。"
+        if service_is_enabled; then
+            :
+        elif [ "$?" = 1 ]; then
+            service_enable && service_is_enabled || {
+                err "sing-box 正在运行，但设置开机自启动失败。"
                 return 1
             }
+        else
+            err "无法确认 sing-box 开机自启动状态，已取消修改。"
+            return 1
         fi
         info "sing-box 服务已在运行，无需重复启动。"
         return 0
@@ -19146,7 +19396,7 @@ stop_service_action() {
     fi
     service_stop || failed=1
     stop_singbox_config_processes || failed=1
-    if service_manager_is_active || [ -n "$(singbox_config_pids)" ]; then
+    if ! service_manager_is_inactive || [ -n "$(singbox_config_pids)" ]; then
         err "sing-box 服务或当前配置对应的残留进程仍在运行。"
         return 1
     fi
@@ -19158,17 +19408,21 @@ stop_service_action() {
 }
 
 singbox_summary_line() {
-    local version status
-
+    local version status symbol=●
     if ! singbox_installed; then
-        echo " sing-box：未安装"
-        return 0
+        symbol=○
+        status=未安装
+    else
+        if ! version="$(singbox_version)" || [ -z "$version" ] || [ "$version" = "-" ]; then
+            version=版本未知
+        fi
+        status="$version $(service_status_short)"
     fi
-    if ! version="$(singbox_version)" || [ -z "$version" ] || [ "$version" = "-" ]; then
-        version="版本未知"
-    fi
-    status="$(service_status_short)"
-    printf ' sing-box：%s %s\n' "$version" "$status"
+    printf ' '
+    ui_status "$status" "$symbol"
+    printf ' sing-box   '
+    ui_status "$status"
+    printf '\n'
 }
 
 ssh_port_summary_line() {
@@ -19176,7 +19430,7 @@ ssh_port_summary_line() {
 
     ports="$(ssh_port_state 2>/dev/null)" || ports=""
     [ -n "$ports" ] || ports="无法读取"
-    printf ' SSH 端口：%s\n' "$ports"
+    printf '   SSH 端口   %s\n' "$ports"
 }
 
 node_state() {
@@ -19201,34 +19455,64 @@ node_address() {
     printf '%s\n' "${addresses:--}"
 }
 
-node_summary() {
-    local protocol label status
+ui_ipv4_dns() {
+    local line addresses=""
+    while read -r line; do
+        [ -n "$line" ] || continue
+        addresses+="${addresses:+ / }${line#nameserver }"
+    done < <(ipv4_dns_lines)
+    printf '%s\n' "${addresses:-无法确认}"
+}
 
-    # 未知配置会参与 sing-box -C 加载，必须整体告警；两个受管协议文件自身的
-    # 权限、类型与内容则由 protocol_node_status 分别判断，避免一个损坏遮住另一个。
+# 主菜单只展示摘要。节点菜单同时取得本轮状态，渲染与按键分发共用同一份判断。
+node_summary() {
+    local protocol label status detail layout=valid separated=0
+    local vless=unknown ss=unknown
     if ! node_config_dir_layout_valid >/dev/null 2>&1; then
-        printf '%s\n 节点状态：异常，请进入节点管理检查\n' '----------------------------------------'
-        return 0
+        ui_rule
+        ui_text 31 ' 节点状态：异常，请检查配置目录'
+        printf '\n'
+        layout=invalid
     fi
     for protocol in vless ss; do
-        status="$(protocol_node_status "$protocol" 2>/dev/null || printf '%s\n' damaged)"
-        [ "$protocol" = "vless" ] && label="VLESS Reality" || label="Shadowsocks"
+        [ "$layout" = valid ] || break
+        status="$(protocol_node_status "$protocol" 2>/dev/null)" || status=unknown
+        label="$(node_protocol_display_name "$protocol")"
+        if [ "$status" != absent ] && [ "$separated" -eq 0 ]; then
+            ui_rule
+            separated=1
+        fi
         case "$status" in
-            absent) continue ;;
-            damaged)
-                printf '%s\n' '----------------------------------------'
-                printf ' %s 节点\n 状态：损坏，请进入节点管理检查\n' "$label"
-                ;;
             normal|deviated)
-                load_protocol_state "$protocol" >/dev/null 2>&1 || continue
-                [ "$status" = "normal" ] && status="已创建" ||
-                    status="已创建（配置已偏离 vpsbox 管理模板）"
-                printf '%s\n' '----------------------------------------'
-                printf ' %s 节点\n 状态：%s\n 名称：%s\n 地址：%s\n 端口：%s\n' \
-                    "$label" "$status" "$NAME" "$DOMAIN" "$PORT"
+                # 在子进程读取节点，避免把凭据和端口留给后续菜单动作。
+                if detail="$(load_protocol_state "$protocol" 2>/dev/null &&
+                    printf '%s\n   %s:%s' "$NAME" "$(uri_host "$DOMAIN")" "$PORT")"; then
+                    ui_text 36 " $label"
+                    printf '%*s%s\n' "$((17 - ${#label}))" '' "$detail"
+                    if [ "$status" = deviated ]; then
+                        ui_text 33 '   配置已偏离 vpsbox 管理模板'
+                        printf '\n'
+                    fi
+                else
+                    status=unknown
+                fi
                 ;;
         esac
+        case "$status" in
+            damaged) ui_text 31 " $label   配置损坏"; printf '\n' ;;
+            unknown)
+                detail=无法读取
+                command -v jq >/dev/null 2>&1 || detail+='（缺少 jq）'
+                ui_text 33 " $label   $detail"
+                printf '\n'
+                ;;
+        esac
+        printf -v "$protocol" '%s' "$status"
     done
+    if [ "$#" -eq 2 ]; then
+        printf -v "$1" '%s' "$vless"
+        printf -v "$2" '%s' "$ss"
+    fi
 }
 
 reboot_required_state() {
@@ -19404,66 +19688,97 @@ limit_systemd_journal() {
 # 9. 菜单与交互
 # ==============================================================================
 show_menu() {
-    clear 2>/dev/null || true
-    cat <<EOF
-========================================
- $APP_NAME
-========================================
- 版本：$VPSBOX_VERSION
- 提示：输入 vpsbox 打开管理面板
-EOF
+    ui_clear
+    ui_edge
+    ui_text '1;36' " $APP_NAME "
+    ui_text 32 "$VPSBOX_VERSION"
+    ui_text 90 '        快捷命令: vpsbox'
+    printf '\n'
+    ui_edge
     vpsbox_update_notice
-    cat <<EOF
-----------------------------------------
-$(singbox_summary_line)
-$(ssh_port_summary_line)
-EOF
+    singbox_summary_line
+    ssh_port_summary_line
+    printf '   IPv4 DNS   %s\n' "$(ui_ipv4_dns)"
     node_summary
-    cat <<EOF
-----------------------------------------
- IPv4 DNS：
-$(ipv4_dns_lines)
-----------------------------------------
- [1] 节点管理
- [2] sing-box 管理
- [3] 系统优化
- [4] 主机防火墙
- [5] 一键检测
- [6] 第三方脚本
-----------------------------------------
- [00] 更新 vpsbox
- [88] 卸载 vpsbox
- [0] 退出
-========================================
-EOF
+    ui_rule
+    ui_item 1 节点管理
+    ui_item 2 'sing-box 管理'
+    ui_item 3 系统优化
+    ui_item 4 主机防火墙
+    ui_item 5 一键检测
+    ui_item 6 第三方脚本
+    ui_rule
+    ui_item 00 '更新 vpsbox'
+    ui_item 88 '卸载 vpsbox'
+    ui_item 0 退出
+    ui_edge
 }
 
 node_menu() {
-    local opt
+    local opt vless_state ss_state link_available key status label group
+    local -a actions
 
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 节点管理
-========================================
-$(singbox_summary_line)
-$(node_summary)
-----------------------------------------
- [1] 创建/重建 VLESS Reality 节点（推荐）
- [2] 创建/重建 Shadowsocks 节点
- [3] 查看节点链接
- [4] 删除 VLESS Reality 节点
- [5] 删除 Shadowsocks 节点
- [6] 回国流量限制（$(egress_policy_status_label || true)）
- [7] IP 出站策略（$(ip_outbound_policy_summary || true)）
-----------------------------------------
- [0] 返回主菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || exit 0
+        ui_clear
+        ui_title '主菜单 > 节点管理'
+        singbox_summary_line
+        node_summary vless_state ss_state
+        actions=()
+        link_available=0
+        for key in 1 2; do
+            if [ "$key" = 1 ]; then
+                status="$vless_state"
+                label='VLESS Reality'
+            else
+                status="$ss_state"
+                label=Shadowsocks
+            fi
+            case "$status" in
+                absent)
+                    [ "$key" != 1 ] || label+='（推荐）'
+                    actions[key]="创建 $label"
+                    ;;
+                normal|deviated)
+                    actions[key]="重建 $label"
+                    actions[key+3]="删除 $label"
+                    link_available=1
+                    ;;
+                damaged) actions[key+3]="清理损坏的 $label" ;;
+            esac
+        done
+        [ "$link_available" = 0 ] || actions[3]=查看节点链接
+        # 普通增删需要两份配置都可校验，受控清理只允许单个损坏节点。
+        case "$vless_state:$ss_state" in
+            *unknown*) unset 'actions[1]' 'actions[2]' 'actions[4]' 'actions[5]' ;;
+            damaged:damaged)
+                unset 'actions[4]' 'actions[5]'
+                warn "两个节点均已损坏，无法自动清理。"
+                ;;
+            damaged:*) unset 'actions[2]' 'actions[5]' ;;
+            *:damaged) unset 'actions[1]' 'actions[4]' ;;
+        esac
+        for group in '1 2 3' '4 5'; do
+            local first=1
+            for key in $group; do
+                [ -n "${actions[key]:-}" ] || continue
+                [ "$first" = 0 ] || ui_rule
+                first=0
+                ui_item "$key" "${actions[key]}"
+            done
+        done
+        ui_rule
+        ui_item 6 回国流量限制 "$(egress_policy_status_label || true)"
+        ui_item 7 'IP 出站策略' "$(ip_outbound_policy_summary || true)"
+        ui_back
+        ui_read opt || exit 0
         echo ""
 
+        # 仅在输入为单个合法数字后才用作数组下标。
+        if [[ "$opt" = [1-5] && -z "${actions[opt]:-}" ]]; then
+            warn "当前选项不可用：$opt"
+            pause
+            continue
+        fi
         case "$opt" in
             1) run_menu_action create_vless_reality_node; pause ;;
             2) run_menu_action create_or_rebuild_node; pause ;;
@@ -19482,24 +19797,20 @@ singbox_menu() {
     local opt
 
     while true; do
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- sing-box 管理
-========================================
-$(singbox_summary_line)
-$(show_singbox_version_advice)
-----------------------------------------
- [1] 启动服务
- [2] 停止服务
- [3] 重启服务
- [4] 更新 sing-box
- [5] 检查上游最新稳定版
-----------------------------------------
- [0] 返回主菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || exit 0
+        ui_clear
+        ui_title '主菜单 > sing-box 管理'
+        singbox_summary_line
+        ui_rule
+        show_singbox_version_advice
+        ui_rule
+        ui_item 1 启动服务
+        ui_item 2 停止服务
+        ui_item 3 重启服务
+        ui_rule
+        ui_item 4 '更新 sing-box'
+        ui_item 5 检查上游最新稳定版
+        ui_back
+        ui_read opt || exit 0
         echo ""
 
         case "$opt" in
@@ -19515,53 +19826,42 @@ EOF
 }
 
 system_menu() {
-    local opt ntp_label journal_label
-
+    local opt ntp_label journal_label reboot tcp dns_choice
     while true; do
         detect_os
-        ntp_label="开启 NTP 时间同步"
-        journal_label="限制 journald 日志大小"
-        if [ "$OS" = "alpine" ]; then
+        ntp_label="NTP 时间同步"
+        journal_label="journald 日志限制"
+        if [ "$OS" = alpine ]; then
             ntp_label+="（Alpine/OpenRC 不适用）"
             journal_label+="（Alpine/OpenRC 不适用）"
         fi
-        clear 2>/dev/null || true
-        cat <<EOF
-========================================
- 系统优化
-========================================
- NTP：$(ntp_sync_state)
- SSH：端口 $(ssh_port_state)
- Fail2ban：$(fail2ban_service_state) / SSH 防护$(fail2ban_sshd_state)
- IPv6：$(ipv6_summary_state)
- BBR + fq：$(bbr_fq_summary_state)
- TCP 缓冲区：$(tcp_buffer_summary_state)
- journald 日志限制：$(journald_limit_state)
- 系统重启：$(reboot_required_state)
-----------------------------------------
- 基础
- [1] 系统更新
- [2] 垃圾清理
- [3] 修改主机名
- [4] $ntp_label
-
- SSH 安全
- [5] 修改 SSH 端口
- [6] 安装 Fail2ban
-
- 网络
- [7] 修改 IPv4 DNS
- [8] 开启 BBR + fq
- [9] TCP 缓冲区调优
-
- 维护
- [10] $journal_label
- [11] 查看/恢复 vpsbox 系统改动
-----------------------------------------
- [0] 返回主菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || exit 0
+        ui_clear
+        ui_title '主菜单 > 系统优化'
+        reboot="$(reboot_required_state)"
+        [ "$reboot" != 不需要 ] || reboot=无需
+        printf ' IPv6 %s | ' "$(ipv6_summary_state)"
+        ui_status "${reboot}重启"
+        printf '\n'
+        ui_rule
+        ui_item 1 系统更新
+        ui_item 2 垃圾清理
+        ui_item 3 修改主机名
+        ui_item 4 "$ntp_label" "$(ntp_sync_state)"
+        ui_rule
+        ui_item 5 '修改 SSH 端口' "$(ssh_port_state)"
+        ui_item 6 Fail2ban "$(fail2ban_summary_state)"
+        ui_rule
+        ui_item 7 '修改 IPv4 DNS'
+        ui_item 8 'BBR + fq' "$(bbr_fq_summary_state)"
+        tcp="$(tcp_buffer_summary_state)"
+        # 仅压缩正常档位，未生效、检测失败等状态原样保留。
+        case "$tcp" in 第?档（*）) tcp="${tcp%%（*}" ;; esac
+        ui_item 9 'TCP 缓冲区调优' "$tcp"
+        ui_rule
+        ui_item 10 "$journal_label" "$(journald_limit_state)"
+        ui_item 11 查看/恢复系统改动
+        ui_back
+        ui_read opt || exit 0
         echo ""
 
         case "$opt" in
@@ -19571,7 +19871,11 @@ EOF
             4) run_menu_action enable_ntp_sync; pause ;;
             5) ssh_port_change_menu ;;
             6) run_menu_action install_fail2ban; pause ;;
-            7) run_menu_action change_ipv4_dns; pause ;;
+            7)
+                dns_choice=""
+                run_menu_action change_ipv4_dns dns_choice
+                [ "$dns_choice" = 0 ] || pause
+                ;;
             8) run_menu_action enable_bbr_fq; pause ;;
             9) tcp_buffer_menu ;;
             10) run_menu_action limit_systemd_journal; pause ;;
@@ -19582,116 +19886,64 @@ EOF
     done
 }
 
+show_script_info() {
+    ui_clear
+    ui_title "第三方脚本 > $1"
+    printf ' 作者   %s\n' "$2"
+    ui_rule
+    printf ' 项目地址\n %s\n' "$3"
+    ui_rule
+    printf ' 上游命令%s\n %s\n' "${5:-}" "$4"
+    if [ -n "${5:-}" ]; then
+        ui_rule
+        ui_text 31 ' 警告：执行重装会清除整个系统盘的数据！'
+        printf '\n'
+    fi
+    ui_edge
+}
+
 show_ip_quality_script_info() {
-    clear 2>/dev/null || true
-    cat <<'EOF'
-========================================
- IP 质量体检脚本
-========================================
- 项目地址：
- https://github.com/xykt/ScriptMenu
-
- 上游命令：
- bash <(curl -Ls https://Check.Place) -I
-
- 说明：vpsbox 仅提供第三方脚本链接和命令提示，
- 不会自动执行。
-========================================
-EOF
+    show_script_info 'IP 质量体检脚本' xykt https://github.com/xykt/ScriptMenu \
+        'bash <(curl -Ls https://Check.Place) -I'
 }
 
 show_network_quality_script_info() {
-    clear 2>/dev/null || true
-    cat <<'EOF'
-========================================
- 网络质量体检脚本
-========================================
- 项目地址：
- https://github.com/xykt/ScriptMenu
-
- 上游命令：
- bash <(curl -Ls https://Check.Place) -N
-
- 说明：vpsbox 仅提供第三方脚本链接和命令提示，
- 不会自动执行。
-========================================
-EOF
+    show_script_info '网络质量体检脚本' xykt https://github.com/xykt/ScriptMenu \
+        'bash <(curl -Ls https://Check.Place) -N'
 }
 
 show_tcp_quality_script_info() {
-    clear 2>/dev/null || true
-    cat <<'EOF'
-========================================
- TCP 质量检测脚本
-========================================
- 项目地址：
- https://github.com/ibsgss/TcpQuality
-
- 上游命令：
- bash <(curl -fsSL https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh)
-
- 说明：vpsbox 仅提供第三方脚本链接和命令提示，
- 不会自动执行。
-========================================
-EOF
+    show_script_info 'TCP 质量检测脚本' ibsgss https://github.com/ibsgss/TcpQuality \
+        'bash <(curl -fsSL https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh)'
 }
 
 show_node_quality_script_info() {
-    clear 2>/dev/null || true
-    cat <<'EOF'
-========================================
- VPS 综合质量测试脚本
-========================================
- 项目地址：
- https://github.com/LloydAsp/NodeQuality
-
- 上游命令：
- bash <(curl -sL https://run.NodeQuality.com)
-
- 说明：vpsbox 仅提供第三方脚本链接和命令提示，
- 不会自动执行。
-========================================
-EOF
+    show_script_info 'VPS 综合质量测试脚本' LloydAsp https://github.com/LloydAsp/NodeQuality \
+        'bash <(curl -sL https://run.NodeQuality.com)'
 }
 
 show_reinstall_script_info() {
-    clear 2>/dev/null || true
-    cat <<'EOF'
-========================================
- 一键 VPS 系统重装脚本
-========================================
- 项目地址：
- https://github.com/bin456789/reinstall
-
- 上游命令（安装 Debian 13）：
- curl -fL https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh -o reinstall.sh && bash reinstall.sh debian 13
-
- 警告：执行重装会清除整个系统盘的数据。
- vpsbox 仅提供第三方脚本链接和命令提示，
- 不会自动执行。
-========================================
-EOF
+    show_script_info '一键 VPS 系统重装脚本' bin456789 https://github.com/bin456789/reinstall \
+        'curl -fL https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh -o reinstall.sh && bash reinstall.sh debian 13' \
+        '（Debian 13）'
 }
 
 other_scripts_menu() {
     local opt
 
     while true; do
-        clear 2>/dev/null || true
-        cat <<'EOF'
-========================================
- 第三方脚本
-========================================
- [1] IP 质量体检脚本（xykt）
- [2] 网络质量体检脚本（xykt）
- [3] TCP 质量检测脚本（ibsgss）
- [4] VPS 综合质量测试脚本（LloydAsp）
- [5] 一键 VPS 系统重装脚本（bin456789）
-----------------------------------------
- [0] 返回主菜单
-========================================
-EOF
-        read -r -p "请输入选项: " opt || exit 0
+        ui_clear
+        ui_title '主菜单 > 第三方脚本'
+        ui_item 1 'IP 质量体检脚本（xykt）'
+        ui_item 2 '网络质量体检脚本（xykt）'
+        ui_item 3 'TCP 质量检测脚本（ibsgss）'
+        ui_item 4 'VPS 综合质量测试脚本（LloydAsp）'
+        ui_rule
+        ui_item 5 '一键 VPS 系统重装脚本（bin456789）'
+        ui_rule
+        echo ' 仅提供项目地址和命令，不自动执行。'
+        ui_back
+        ui_read opt || exit 0
         echo ""
 
         case "$opt" in
@@ -19727,7 +19979,7 @@ main_loop() {
         # 只有新版已完成初始化并成功渲染首个菜单，且收到本次更新的一次性握手变量，
         # 才确认自更新启动成功；普通启动不会误用陈旧 .previous。
         confirm_pending_vpsbox_update
-        read -r -p "请输入选项: " opt || exit 0
+        ui_read opt || exit 0
         echo ""
 
         case "$opt" in
@@ -19737,7 +19989,15 @@ main_loop() {
             4) run_menu_action firewall_menu ;;
             5) run_menu_action run_self_check; pause ;;
             6) run_menu_action other_scripts_menu ;;
-            00) run_menu_action update_vpsbox; pause ;;
+            00)
+                ui_clear
+                ui_title '主菜单 > 更新 vpsbox'
+                printf ' 当前版本   %s\n' "$VPSBOX_VERSION"
+                ui_rule
+                run_menu_action update_vpsbox
+                ui_edge
+                pause
+                ;;
             88) run_menu_action uninstall_all; pause ;;
             0) exit 0 ;;
             *) warn "无效选项：$opt"; pause ;;

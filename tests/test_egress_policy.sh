@@ -104,6 +104,8 @@ test_egress_default_and_preset_inherited_by_creation() {
         publish_staged_node ss
         commit_node_transaction
         validate_egress_policy
+        service_is_running() { return 2; }
+        [[ "$(egress_policy_summary)" == *服务状态无法确认* ]] || fail '查询失败时不能断言服务未运行'
         assert_eq 0 "$policy_restarts"
         jq -e '[.route.rules[].action] == ["reject","sniff","reject","resolve","reject"]' "$NODE_CONFIG_DIR/30-egress-policy.json" >/dev/null
     )
@@ -264,7 +266,7 @@ test_egress_rule_permissions_are_not_content_damage() {
         policy_download_fail=1
         apply_egress_policy off
         apply_egress_policy ip:prefer_ipv6
-        assert_eq IPV6优先 "$(ip_outbound_policy_summary)"
+        assert_eq 'IPv6 优先' "$(ip_outbound_policy_summary)"
         if apply_egress_policy on > "$output" 2>&1; then fail '重新开启必须校验缓存权限'; fi
         assert_file_contains "$output" 'root:root.*0400.*0600'
         chmod 0600 "$rule"
@@ -748,7 +750,7 @@ test_ip_policy_only_v4_keeps_full_cn_check_before_filtering() {
             .route.rules[0].ip_version == 6 and .route.rules[4].strategy == "prefer_ipv4" and
             .route.rules[6].strategy == "ipv4_only"' "$NODE_CONFIG_DIR/30-egress-policy.json" >/dev/null
         apply_egress_policy off
-        assert_eq 仅IPV4 "$(ip_outbound_policy_summary)"
+        assert_eq '仅 IPv4' "$(ip_outbound_policy_summary)"
         validate_egress_policy
     )
 }
@@ -772,7 +774,7 @@ test_ip_policy_preset_inherits_and_last_deletion_keeps_preference() {
         publish_node_deletion ss SS
         commit_node_transaction
         [ ! -e "$NODE_CONFIG_DIR/30-egress-policy.json" ]
-        assert_eq IPV6优先 "$(ip_outbound_policy_summary)"
+        assert_eq 'IPv6 优先' "$(ip_outbound_policy_summary)"
     )
 }
 
@@ -956,7 +958,7 @@ test_ip_policy_legacy_cn_and_corrupt_cache_recovery() {
         egress_case ip-legacy
         egress_add_ss
         egress_install_legacy_policy
-        assert_eq IPV4优先 "$(ip_outbound_policy_summary)"
+        assert_eq 'IPv4 优先' "$(ip_outbound_policy_summary)"
         policy_download_fail=1
         apply_egress_policy ip:prefer_ipv6
         jq -e '.version == 1 and .ip_strategy == "prefer_ipv6"' "$CONFIG_DIR/vpsbox-egress.json" >/dev/null
@@ -966,12 +968,12 @@ test_ip_policy_legacy_cn_and_corrupt_cache_recovery() {
         printf damaged > "$rule"
         apply_egress_policy off
         validate_egress_policy
-        assert_eq IPV6优先 "$(ip_outbound_policy_summary)"
+        assert_eq 'IPv6 优先' "$(ip_outbound_policy_summary)"
         policy_download_fail=0
         apply_egress_policy update
         apply_egress_policy on
         validate_egress_policy
-        assert_eq IPV6优先 "$(ip_outbound_policy_summary)"
+        assert_eq 'IPv6 优先' "$(ip_outbound_policy_summary)"
     )
 }
 
@@ -1003,15 +1005,15 @@ test_ip_policy_menu_and_node_status_labels() {
         pause() { :; }; clear() { :; }
         ip_outbound_policy_menu <<< $'1\ny\n2\nn\n3\ny\n4\ny\n0' > "$output"
         assert_eq $'ip:default\nip:prefer_ipv6\nip:ipv4_only' "$(cat "$calls")"
-        assert_file_contains "$output" '作用范围：所有 sing-box 节点'
+        assert_file_not_contains "$output" '作用范围'
         assert_file_not_contains "$output" '允许使用|控制节点|无需修改'
-        singbox_summary_line() { :; }; node_summary() { :; }
+        singbox_summary_line() { :; }; node_summary() { printf -v "$1" absent; printf -v "$2" absent; }
         node_menu <<< '0' > "$output"
-        assert_file_contains "$output" '[[]6[]] 回国流量限制（已关闭）'
-        assert_file_contains "$output" '[[]7[]] IP 出站策略（默认）'
+        assert_file_contains "$output" '[[]6[]] +回国流量限制 +已关闭'
+        assert_file_contains "$output" '[[]7[]] +IP 出站策略 +默认'
         egress_policy_menu <<< '0' > "$output"
-        assert_file_contains "$output" '当前状态：已关闭'
-        assert_file_contains "$output" '作用范围：所有 sing-box 节点'
+        assert_file_contains "$output" '当前状态 +已关闭'
+        assert_file_not_contains "$output" '作用范围'
         assert_file_not_contains "$output" 'geolocation|摘要|更新时间|VLESS'
     )
 }
